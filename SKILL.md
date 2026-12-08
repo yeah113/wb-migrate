@@ -1,11 +1,11 @@
 ---
 name: wb-migrate
-description: WorkBuddy 全局备份与迁移工具 v3.2 — 适配国内版 WorkBuddy 5.6-5.9（5.9.0 实测）。全量或按模块选择性导出对话、任务、记忆、配置、连接器、专家、定时任务、技能、产物、分享文件、应用、助理；带 sha256 校验清单的结构化备份包；恢复支持覆盖/合并/重命名三种冲突策略，导入前自动快照并可用 rollback 命令回滚；敏感信息（Token/密钥/凭据）默认脱敏。适用于备份 WorkBuddy 数据、迁移到新账号/新电脑、跨系统（macOS/Windows/Linux）迁移、修复跨平台路径错误、旧版备份包恢复等场景。
-  另提供 compat（环境兼容性报告）、selftest（跨平台端到端一致性自检）、accounts / switch（同设备多账号切换与隔离）命令。
-  **v3.3.0**：experts 模块补齐 `plugins/cache/experts`（5.9 专家实体真实位置）并新增插件注册表合并；新增 `wb_auto.py` 免手动自动恢复（退出即恢复 + 自动重开）；Windows 编码与不可读文件加固。
+description: WorkBuddy 全局备份与迁移工具 v3.4.0 — 适配国内版 WorkBuddy 5.6-5.12（5.12.3 实测）。全量或按模块选择性导出对话、任务、记忆、配置、连接器、专家、定时任务、技能、产物、分享文件、应用、助理；带 sha256 校验清单的结构化备份包；恢复支持覆盖/合并/重命名三种冲突策略，导入前自动快照并可用 rollback 命令回滚；敏感信息（Token/密钥/凭据）默认脱敏。适用于备份 WorkBuddy 数据、迁移到新账号/新电脑、跨系统（macOS/Windows/Linux）迁移、修复跨平台路径错误、旧版备份包恢复等场景。
+  另提供 --profile 预设档案（lite/full/backup/auto）、doctor（导入后资产就位校验 X/X 项）、稳定错误码（E-LOCK/E-SANDBOX 等）、compat（环境兼容性报告）、selftest（跨平台端到端一致性自检）、accounts / switch（同设备多账号切换与隔离）命令。
+  专家实体覆盖 plugins/cache/experts（5.9 真实落盘位置）；Windows 可用 wb_auto.py 免手动自动恢复（退出即恢复 + 自动重开）。
 ---
 
-# wb-migrate v3.3.0 — WorkBuddy 全局备份与迁移
+# wb-migrate v3.4.0 — WorkBuddy 全局备份与迁移
 
 ## 触发场景
 
@@ -14,10 +14,26 @@ description: WorkBuddy 全局备份与迁移工具 v3.2 — 适配国内版 Work
 - **同设备多账号切换** / "换回原来的账号" / "两个账号的数据不要混在一起"
 - 跨平台（macOS ↔ Windows ↔ Linux）迁移、路径错误修复
 - 只迁移部分数据（如仅技能、仅对话）
+- **迁移后确认资产是否就位** / "技能/记忆/对话有没有搬过来"
 - 恢复后需要撤销 / 回滚
 - 处理旧版 wb-migrate (v1/v2) 创建的备份包
 
 ## 使用方法
+
+### 0. 预设档案（推荐先选档，免拼参数）
+
+| profile | 端 | 含义 |
+|---------|----|------|
+| `lite` | backup / restore | 9 个核心模块，不含产物/分享/应用大目录（换电脑最快） |
+| `full` | backup / restore | 全部 12 模块 + `app/traces` 等大目录（完整搬家） |
+| `backup` | backup | 全模块归档，不含大目录 |
+| `auto` | restore | 包内全部模块 + 自动路径/账号映射（目标端零配置） |
+
+```bash
+python3 .../wb_migrate.py backup  --profile lite -o ~/Desktop
+python3 .../wb_migrate.py restore ~/Desktop/wb-backup-*.tar.gz --profile auto
+```
+显式 `--modules` 优先于 `--profile`；`--include-large` 可单独叠加。
 
 ### 1. 扫描当前数据（只读）
 ```bash
@@ -143,8 +159,9 @@ python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py compat
 python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py selftest
 python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py accounts
 python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py switch --to <USER_ID> --dry-run
-python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py backup -o D:\Backup
-python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py restore "D:\Backup\wb-backup-xxx.tar.gz" --conflict merge --auto-map
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py backup --profile lite -o D:\Backup
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py restore "D:\Backup\wb-backup-xxx.tar.gz" --profile auto
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py doctor
 ```
 > `scripts/wb.py` 是三端统一入口：检查 Python 3.9+（过低时自动探测 python3 → python → py -3 重启）、
 > 强制 UTF-8 输出、参数与退出码原样透传。macOS / Linux 同样用它：`python3 scripts/wb.py <命令>`。
@@ -155,8 +172,7 @@ python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py restore "D:\Back
 > SkillHub 分发的技能包只含 `.md` / `.py` / `.yaml` / `.json`，**不含 `wb-migrate.bat` / `wb-migrate.sh`**
 > （市场不接受 `.bat`）。这两个文件仅 GitHub 仓库版附带，功能与 `wb.py` 等价。
 
-### 16. 免手动自动恢复（v3.3.0 · Windows 推荐）
-
+### 16. 免手动自动恢复（Windows 推荐）
 不再需要「手动退出 → 手动双击 bat」。注册看门狗后随手退出 WorkBuddy 即可：
 
 ```bash
@@ -179,111 +195,32 @@ python .../wb_auto.py cancel
 `--target-user-id`、`--conflict`、`--timeout`（等退出上限，默认 3600s）、
 `--no-registry`、`--registry-policy merge|overwrite`。
 
-## Windows 实战踩坑（必读）
-
-### 1. 专家「没迁移」的根因（v3.3.0 已修）
-5.9 起专家实体**不在** `~/.workbuddy/experts/`（那里基本是空壳），真实位置是：
-
-```
-~/.workbuddy/plugins/cache/experts/<slug>/<version>/     # 专家包本体 agents/ avatars/ SKILL.md
-~/.workbuddy/plugins/installed_plugins.json              # 安装记录（plugins 字典）
-~/.workbuddy/plugins/marketplaces/experts|my-experts/    # 市场目录
-~/.workbuddy/experts/custom/<uid>/                       # 自定义专家，按账号分目录
-```
-
-而 `plugins` 在 `ALWAYS_EXCLUDE_TOP_DIRS` 里。v3.2 的 experts 模块只写了 `dirs=["experts"]`，
-导致备份包里专家恒为「1 文件 / 249B」。v3.3.0 已补齐上述目录与注册表文件
-（实测该机 experts 模块由 1 文件/249B → **102 文件 / 58.1MB**）。
-
-**只恢复文件还不够**：注册表没有条目 App 仍不显示专家。`wb_auto.py` 会额外把包内
-`plugins/installed_plugins.json` 的 `plugins` 键并入本机（默认 merge，先自动备份
-`*.json.wb-bak-<ts>`），并把 `experts/custom/<旧uid>/` 的内容补进目标账号目录。
-
-### 2. 沙箱 / 权限会拦非 ASCII 路径
-受限执行环境（被沙箱包裹的 agent shell）里读 `~/.workbuddy` 下含中文的路径会被拦：
-
-```
-[权限不足] [Errno 13] Permission denied: ...\tasks\双品牌周度分析-0701\1.json
-[sandbox] 命令被沙箱拦截 (file-read)
-```
-
-`dangerouslyDisableSandbox`、换 PowerShell 通道**都绕不过**（拦截发生在子进程层）。
-做法是先定位、再用 `--exclude` 跳过，备份照常完成：
-
-```powershell
-# 定位非 ASCII 路径（元数据读取不受影响）
-Get-ChildItem "$HOME\.workbuddy\tasks" -Recurse -File |
-  Where-Object { $_.FullName -match '[^\x00-\x7F]' }
-```
-
-```bash
-# 跳过（--exclude 可多次）
-wb-migrate backup -o ~/Desktop --exclude "tasks/双品牌周度分析-0701/*"
-```
-
-实测这类文件通常极少（该机全盘仅 2 个）。
-
-### 3. 输出接管道会让脚本抛 UnicodeDecodeError
-接 `grep` / `head` 时 Windows 控制台按 GBK 输出，Python 侧会炸：
-
-```
-UnicodeDecodeError: 'utf-8' codec can't decode byte 0xd4 in position 464
-```
-
-v3.3.0 已在 `main()` 强制 `stdout/stderr.reconfigure(encoding="utf-8", errors="replace")`。
-仍建议**重定向到文件再读**，不要接管道：
-
-```bash
-export PYTHONIOENCODING=utf-8
-wb-migrate restore <pkg> > restore.log 2>&1
-```
-
-### 4. 别用 `-q`
-`-q` 只留 WARN，会把**逐表明细、文件动作统计、账号映射条数、回滚快照路径**全部吞掉，
-事后无法核对迁移结果。核对时一律不加 `-q`。
-
-### 5. 恢复会被 `EXIT_PERMISSION(3)` 拒绝
-Windows 下检测到 WorkBuddy 在跑就直接返回 3（恢复入口的占用守卫），因为 `workbuddy.db`
-被进程锁住。**退出要连托盘图标一起退**，只关窗口不够。这正是 `wb_auto.py` 存在的理由。
-
-### 6. `schtasks.exe` 可能被安全策略禁用
-报 `PROGRAM BLOCKED BY SECURITY POLICY: schtasks.exe` 时，到
-「安全中心 → 命令安全 → 程序黑名单」移除 `schtasks.exe`，或退回 `--now` 手动执行。
-
-### 7. 同机「A 账号 → B 账号」到底生效没
-- 默认 `merge` 对**已存在的行/文件一律跳过**，同机重放看起来「什么都没发生」——这是正常的
-- 真正的账号迁移靠 `--auto-map` 的 `merge_user_ids()`：直接
-  `UPDATE sessions SET user_id=目标 WHERE user_id=源 AND id IN (包内 session)`，
-  **不依赖 `--conflict overwrite`**，用默认 `merge` 即可，不会覆盖既有数据
-- 恢复前自动快照到 `~/.workbuddy/.wb-migrate-history/restore-{id}/`，`rollback --latest` 撤销
-- 局限：`memory` 按 `memory/<uid>_memory.md` 分账号存，merge 下旧账号记忆文件不会被当前账号读取；
-  要连记忆一起并，需单独做内容级合并
-
 ## 模块清单（--modules 可选值）
 
 | 模块 id | 名称 | 包含内容 | 数据库表 |
 |---------|------|----------|----------|
-| conversations | 对话 | projects/、workspace/、sessions/ | sessions、session_usage、workspaces、workspace_trust_decisions |
-| tasks | 任务 | tasks/、plans/、todos/ | — |
-| memory | 记忆 | memory/、memery/、storage/user-*/ | — |
-| config | 配置 | local_storage/、cli-env/、project-resources/ + settings.json、mcp.json、argv.json、models.json 等 | migration_meta |
-| connectors | 连接器 | connectors/（凭据脱敏）+ mcp.json | — |
-| experts | 专家 | `experts/`、**`plugins/cache/experts/`**、`plugins/marketplaces/{experts,my-experts}/`、`expert-history.json`、`plugins/installed_plugins.json`、`plugins/configured-plugins.json`、`plugins/known_marketplaces.json`（v3.3.0 补齐） | — |
+| conversations | 对话 | projects/、workspace/、sessions/ | sessions、session_usage、session_model_switch_events、workspaces、workspace_trust_decisions |
+| tasks | 任务 | tasks/、plans/、todos/、deliverables/、brain/ | — |
+| memory | 记忆 | memory/、memery/、storage/user-*/、knowledge-file-fingerprints/ | — |
+| config | 配置 | local_storage/、cli-env/、project-resources/、assistant-display/、user-display/、templates/、repeat-flow-report/ + settings.json、mcp.json、argv.json、models.json、workspace-display-names.json、mcp-approvals.json、app/app-config.json（仅 personalization 子树） | migration_meta |
+| connectors | 连接器 | connectors/（凭据脱敏）+ mcp.json、.credentials.json | — |
+| experts | 专家 | experts/、credentials/、**plugins/cache/experts/、plugins/marketplaces/experts/、plugins/marketplaces/my-experts/** + expert-history.json、plugins/installed_plugins.json、configured-plugins.json、known_marketplaces.json | — |
 | automations | 定时任务 | automations/、automation-backups/ | automations、automation_runs、automation_runtime_state、automation_delivery_outbox |
-| skills | 技能 | skills/（默认排除自身） | — |
+| skills | 技能 | skills/（默认排除自身，兼容 `@命名空间/技能名` 嵌套安装） | local_skills |
 | artifacts | 产物 | blobs/、clipboard-images/、artifact-index/、media-index/、file-history/、changes-*、file-tree-manifests/、shell-snapshots/ | — |
-| shared | 分享文件 | cloudstudio-deploy-history/（含 shareLink） | — |
-| apps | 应用 | app/、appearance-resources/（--include-large） | buddy_snapshots |
+| shared | 分享文件 | cloudstudio-deploy-history/（含 shareLink）、space-history/ | spaces |
+| apps | 应用 | app/、appearance-resources/、buddy-skill-store/（--include-large） | buddy_snapshots |
 | assistant | 助理 | user-*/（SOUL/IDENTITY/USER/MEMORY/BOOTSTRAP）、inspiration/ + 根级五件套 | — |
 
 始终排除：binaries/、plugins/、logs/、traces/（--include-large 可含）、skills-marketplace/、app/、cache/、security/、`*-wal`/`*-shm` 等；
-5.9 起新增的机器态/跨机有害项也一并排除：`desktop_conversation_migrated`（迁移标记，误迁会阻止目标端导入历史会话）、`.migration-history/`、`.workbuddy-sqlite-migrations/`、`epoch-marker-*.json`、`usage-log.json`、`tencent-docs-engine.port` 等；
+5.9 起新增的机器态/跨机有害项也一并排除：`desktop_conversation_migrated`（迁移标记，误迁会阻止目标端导入历史会话）、`.migration-history/`、`.workbuddy-sqlite-migrations/`、`epoch-marker-*.json`、`usage-log.json`、`tencent-docs-engine.port`、`user-state.json`、`workspace-state.json`、`failover.json*` 等；
 未归类目录用 `--include-other` 纳入。
+复合主键表（`space_folders`、`session_turn_interruptions`）不参与合并（行级 pk 判定不支持复合键）。
 
 ## 核心能力
 
 ### 环境兼容性
-- 支持 WorkBuddy **5.6.0 – 5.9.0**（本机 5.9.0 实测）；更高/更低版本自动降级为 WARN，`< 5.0` 才阻断
+- 支持 WorkBuddy **5.6.0 – 5.12.3**（本机 5.12.3 实测）；更高/更低版本自动降级为 WARN，`< 5.0` 才阻断
 - Python 3.9 – 3.13，**仅标准库**，无需任何 pip 依赖
 - macOS 12+ / **Windows 10 1809 (build 17763)+ / Windows 11 / Server 2019+** / Linux 4.15+
 - Windows 差异处理：长路径自动加 `\\?\` 前缀、非法字符与保留设备名（CON/PRN/AUX…）净化、大小写冲突兜底、
@@ -347,18 +284,81 @@ Windows 下检测到 WorkBuddy 在跑就直接返回 3（恢复入口的占用�
 - `--no-redact` 关闭（包内含明文凭据，仅自用迁移）
 - 脱敏包恢复后连接器需在目标端重新授权
 
-### 数据库合并（10 表 + 跳过 drizzle）
+### 数据库合并（13 表 + 跳过 drizzle）
 - 真实 INSERT OR IGNORE + 列交集插入（跨版本 schema 兼容：源多列丢弃、目标独有 NOT NULL 列填类型零值）
 - 目标缺表默认 WARN 跳过，`--create-missing-tables` 自动按源 DDL 建表
 - `__workbuddy_drizzle_migrations` 永不合入（避免破坏目标 App 迁移状态）
 - edge-sync-mapping-v4.db 作为独立文件复制，不合并
+- 5.10+ 新表：`spaces`（空间/资料库，两个路径列参与 --auto-map）、`local_skills`（技能索引）、
+  `session_model_switch_events`（会话内模型切换）
+
+### 预设档案（--profile）
+| profile | 端 | 行为 |
+|---------|----|------|
+| `lite` | backup / restore | 9 个核心模块，不含 artifacts/shared/apps，恢复端自动映射 |
+| `full` | backup / restore | 全部 12 模块 + 大目录（app/traces/buddy-skill-store） |
+| `backup` | backup | 全模块归档，不含大目录 |
+| `auto` | restore | 包内全部模块 + `--auto-map`（等价于零配置） |
+
+显式 `--modules` 优先级高于 `--profile`。
+
+### 资产就位校验（doctor）
+```bash
+python3 .../wb_migrate.py doctor          # ✓ 资产校验: 10/10 项就位 (all-present)
+python3 .../wb_migrate.py doctor --json   # verdict/present/total/checks[]/missing[]
+```
+- 10 项：对话（sessions+projects）、技能（兼容 `@命名空间/技能名`）、记忆、助理身份、配置、
+  连接器、专家、定时任务、产物索引、工作区可打开率
+- `all-present` 退出 0；`degraded`/`broken` 退出 1，并逐项给出修复提示
+- 恢复流程末尾会自动跑一次 `validate_restore`；`doctor` 是可反复执行的独立体检
+
+### 稳定错误码 + 沙箱剥写预检
+所有失败首行带稳定错误码，可直接查 `references/faq.md`「按错误码速查」：
+`E-LOCK`（库被占用）/ `E-PERM`（无写权限）/ `E-SANDBOX`（沙箱剥写）/ `E-NOTFOUND` /
+`E-BADPKG` / `E-CHECKSUM` / `E-JSON` / `E-DB` / `E-INTERRUPT` / `E-UNKNOWN`。
+
+写预检不只 `write()`——写完立刻读回比对：写入调用成功但内容为空 → 判为沙箱剥写（E-SANDBOX），
+与真正没权限（E-PERM）区分开，避免"看起来恢复成功、实际配置没落盘"。
+
+### 5.10–5.12 资产补齐
+- 索引类：`artifact-index`/`media-index`/`changes-index` 的 `uri` 是 URL 编码绝对路径，
+  恢复时按 `unquote → 前缀重写 → quote` 处理（保留 `file-changes://` 等 scheme）
+- 配置类：`app/app-config.json` 只合并 `personalization` 子树（自定义指令/语气），
+  本机运行时开关（`sandboxSafetyEnabled` 等）不迁移
+- 目录类：`assistant-display/`、`user-display/`、`workspace-display-names.json`、
+  `knowledge-file-fingerprints/`、`deliverables/`、`brain/`、`templates/`、`space-history/`
+- 移出跨机有害运行态：`user-state.json`、`workspace-state.json`、`failover.json*`
+
+### 专家实体与插件注册表
+- 5.9 起专家实体落在 `plugins/cache/experts/<slug>/<version>/`，而 `plugins/` 在顶层排除表里，
+  只按 `experts/` 备份会漏掉全部专家 —— 已显式纳入 `experts` 模块
+- 插件注册表 `plugins/installed_plugins.json` / `configured-plugins.json` / `known_marketplaces.json`
+  随模块备份；`wb_auto.py` 在恢复后再做一次注册表合并（`--no-registry` 可关）
+- 专家插件缓存里的机器态（`.in_use` pid 锁、`.downloaded_at`）不迁移
 
 ### 进度 / 日志 / 中断
 - 控制台分阶段进度 + `~/.workbuddy/logs/wb-migrate-{ts}.log` 全量日志
 - SIGINT 安全停止；备份可 `--resume` 续传，恢复可用 `rollback` 撤销
-- 退出码：0 成功 / 1 错误 / 2 校验失败 / 3 权限不足 / 4 中断
+- 退出码：0 成功 / 1 错误（含 doctor 有缺项） / 2 校验失败 / 3 权限不足（含沙箱剥写） / 4 中断
 
 ## 典型工作流
+
+### 换电脑六步（推荐主线）
+```bash
+# 旧机：选档导出（lite 最快；含对话工作目录文件用 full）
+wb-migrate backup --profile lite -o ~/Desktop
+
+# 传包（微信/网盘/U盘）到新机后，先预演
+wb-migrate restore ~/Desktop/wb-backup-*.tar.gz --profile auto --dry-run
+
+# 新机：正式导入（退出 WorkBuddy 后执行）
+wb-migrate restore ~/Desktop/wb-backup-*.tar.gz --profile auto
+
+# 体检：确认 X/X 项就位，缺项按提示补
+wb-migrate doctor
+
+# 重启 WorkBuddy 验证：旧对话可打开、技能可用
+```
 
 ### 同设备多账号切换（推荐）
 ```bash
@@ -374,12 +374,14 @@ wb-migrate switch --to <原USER_ID>
 wb-migrate backup --output ~/Desktop
 # 切换账号（建议新账号先创建一次任意会话）
 wb-migrate restore ~/Desktop/wb-backup-*.tar.gz --auto-map
+wb-migrate doctor
 ```
 
 ### 跨设备迁移（macOS → Windows）
 ```bash
-# macOS: wb-migrate backup --output ~/Desktop
-# 传输后 Windows: python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py restore D:\backup.tar.gz --auto-map
+# macOS: wb-migrate backup --profile full -o ~/Desktop
+# 传输后 Windows: wb-migrate.bat restore D:\backup.tar.gz --profile auto
+# Windows: wb-migrate.bat doctor
 ```
 
 ### 仅迁移技能与记忆
@@ -397,6 +399,11 @@ wb-migrate rollback --list       # 查看可回滚记录
 ## 限制与注意
 
 - 备份前建议关闭 WorkBuddy，避免数据库写入竞争（工具已用 SQLite backup API 规避 WAL 遗漏）
+- **大库备份的正确跑法**：作为单条命令执行并重定向日志（`wb-migrate.bat backup -o D:\Backup -q > backup.log 2>&1`），只看日志尾部；不要让对话代理逐文件 cat/PowerShell 排查——Windows 沙箱会拦截代理的 file-read，反复被拦 + 长上下文会触发模型重复输出循环（"Now. / Let me emit."），白耗额度
+- **单个文件不可读不会中止备份**（v3.2.1+）：权限/占用/沙箱拦截的文件自动跳过，记录在 manifest 的 `skipped_unreadable`，备份包完整可用
+- **报错先看错误码**：首行 `[E-xxx]` 直接查 `references/faq.md`「按错误码速查」，比读长日志快
+- **`E-SANDBOX` ≠ 权限问题**：写入被沙箱吞掉时文件读回为空，关闭沙箱重跑即可（幂等，不会写脏）
+- **`doctor` 的 degraded 不等于失败**：技能未装、产物索引为空都会降级，按提示补即可
 - **账号切换前必须退出 WorkBuddy**：Windows 下检测到仍在运行会直接阻断（退出码 3），
   macOS/Linux 会告警但继续执行（POSIX 允许移动已打开文件，但缓存数据可能未落盘）
 - 目标账号必须是 `accounts` 能列出的账号；本机从未登录过的全新账号请用 `backup` + `restore --auto-map`

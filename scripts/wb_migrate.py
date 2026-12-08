@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-wb-migrate — WorkBuddy 全局备份与迁移工具 v3.0.0
+wb-migrate — WorkBuddy 全局备份与迁移工具 v3.4.0
 
-适配 WorkBuddy (国内版) 5.8.x 目录结构与数据库 schema，同时保留对 v1/v2 旧备份包的读取兼容。
+适配 WorkBuddy (国内版) 5.6 - 5.12.3 目录结构与数据库 schema，同时保留对 v1/v2 旧备份包的读取兼容。
 
 核心能力:
   - 12 大模块全量 / 按模块选择性导出 (对话/任务/记忆/配置/连接器/专家/定时任务/技能/产物/分享文件/应用/助理)
+  - 专家实体覆盖 plugins/cache/experts 等 5.9 真实落盘位置 + 插件注册表 JSON
+  - 预设档案 --profile lite|full|backup|auto, 免拼模块与映射参数
   - 带版本号与 sha256 校验清单的结构化备份包 (manifest.json + checksums.sha256)
   - 三种冲突处理策略: merge(默认) / overwrite / rename
   - 恢复前自动快照 + rollback 命令回滚
+  - 恢复后 doctor 资产就位校验 (X/X 项就位)
+  - 沙箱剥写预检 (写后读回), 稳定错误码 E-LOCK/E-PERM/E-SANDBOX...
   - 敏感信息默认脱敏 (token/key/凭据), --no-redact 关闭
   - 跨平台 (macOS/Windows/Linux) 路径映射, 含同系统换用户名场景
+  - artifact-index 的 URL 编码路径重写、app-config 仅迁移 personalization 子树
   - 进度与日志双输出, 原子写入, 中断后可 --resume 重试或 rollback 安全中止
 
 用法:
     python3 wb_migrate.py scan
     python3 wb_migrate.py modules
-    python3 wb_migrate.py backup  [-o DIR] [--modules a,b] [--no-redact] ...
+    python3 wb_migrate.py backup  [-o DIR] [--profile lite|full|backup] [--modules a,b] [--no-redact] ...
     python3 wb_migrate.py info    <archive.tar.gz> [--verify]
     python3 wb_migrate.py verify  <archive.tar.gz>
     python3 wb_migrate.py restore <archive.tar.gz> [--conflict merge|overwrite|rename]
-                                  [--modules a,b] [--auto-map] [--dry-run] ...
+                                  [--profile auto|lite|full] [--modules a,b] [--auto-map] [--dry-run] ...
+    python3 wb_migrate.py doctor  [--json]        # 导入后资产就位校验
     python3 wb_migrate.py rollback [--latest|--id ID] [--dry-run] [--prune --keep N]
     python3 wb_migrate.py accounts   # 本机账号清单 (多账号切换场景)
     python3 wb_migrate.py switch --to <USER_ID> [--config-policy keep|overwrite|merge]
@@ -29,7 +35,7 @@ wb-migrate — WorkBuddy 全局备份与迁移工具 v3.0.0
     python3 wb_migrate.py compat     # 环境兼容性自检报告
     python3 wb_migrate.py selftest   # 跨平台一致性用例 (新机器/Windows 上验证)
 
-兼容性: Python 3.9+ (仅标准库); WorkBuddy 5.6 - 5.9+; macOS/Windows/Linux。
+兼容性: Python 3.9+ (仅标准库); WorkBuddy 5.6 - 5.12.3; macOS/Windows/Linux。
 """
 
 import argparse
@@ -53,25 +59,27 @@ import signal
 import sqlite3
 import sys
 import tarfile
+import uuid
 import zlib
 import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Optional, Dict, List, Tuple, Set, Iterable
+from urllib.parse import quote, unquote
 
 # ============================================================
 # [S1] 常量与版本
 # ============================================================
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 BACKUP_FORMAT_VERSION = 3
 SUPPORTED_FORMAT_VERSIONS = {1, 2, 3}
 
 # ------------------------------------------------------------
 # 环境兼容性矩阵 (见 README "环境兼容性" 章节)
 # ------------------------------------------------------------
-WB_TARGET_VERSION = "5.9.0"      # 已实测的目标版本
+WB_TARGET_VERSION = "5.12.3"     # 已实测的目标版本 (本机客户端)
 WB_MIN_VERSION = "5.6.0"         # 低于此版本仅允许读取式备份, 恢复需降级确认
-WB_TESTED_VERSIONS = ["5.6.x", "5.7.x", "5.8.x", "5.9.0"]
+WB_TESTED_VERSIONS = ["5.6.x", "5.7.x", "5.8.x", "5.9.x", "5.10.x", "5.11.x", "5.12.x"]
 PY_MIN_VERSION = (3, 9)          # 兼容 Python 3.9+ (不使用 match / X|Y 等新语法)
 WINDOWS_MIN_BUILD = 17763        # Windows 10 1809 (长路径注册表键起作用的基线)
 WINDOWS_MIN_NAME = "Windows 10 1809"
@@ -85,6 +93,8 @@ UUID_DIR_RE = re.compile(
 REDACTION_PLACEHOLDER = "***WB-REDACTED***"
 REDACTION_RULES_VERSION = 1
 HISTORY_DIRNAME = ".wb-migrate-history"
+BACKUP_SKIPPED_LIMIT = 200                    # manifest 里最多记录的不可读文件数
+_BACKUP_SKIPPED: List[Dict] = []              # 本次备份跳过的不可读文件
 ACCOUNTS_DIRNAME = ".wb-migrate-accounts"     # 同设备多账号隔离区
 ACCOUNT_META_FILE = "account.json"
 ACCOUNT_DATA_DIRNAME = "data"                 # 账号专属数据 (按 wb_home 相对路径存放)
@@ -105,9 +115,66 @@ EXIT_CHECKSUM = 2
 EXIT_PERMISSION = 3
 EXIT_INTERRUPTED = 4
 
+# ------------------------------------------------------------
+# 预设档案 (--profile): 免拼模块/映射参数
+#   backup 端: 决定 modules 与 include_large
+#   restore 端: 决定 auto_map 与是否只恢复精简模块
+# ------------------------------------------------------------
+PROFILES: Dict[str, Dict] = {
+    "lite": {
+        "modules": ["conversations", "tasks", "memory", "config", "connectors",
+                    "experts", "automations", "skills", "assistant"],
+        "include_large": False,
+        "auto_map": True,
+        "desc": "核心资产快速迁移 (不含 产物/分享/应用 大目录)",
+    },
+    "full": {
+        "modules": None,
+        "include_large": True,
+        "auto_map": True,
+        "desc": "完整搬家 (含 app/traces 等大目录, 包体更大)",
+    },
+    "backup": {
+        "modules": None,
+        "include_large": False,
+        "auto_map": False,
+        "desc": "本机备份/归档 (全模块, 不含大目录)",
+    },
+    "auto": {
+        "modules": None,
+        "include_large": False,
+        "auto_map": True,
+        "desc": "恢复端零配置 (包内全部模块 + 自动路径/账号映射)",
+    },
+}
+PROFILE_IDS = list(PROFILES.keys())
+
+# ------------------------------------------------------------
+# 稳定错误码: 面向用户与 Agent 的接口契约
+#   - 码值含义永不变更、不复用; 只允许新增提示
+#   - 与 references/faq.md「按错误码速查」表保持一致
+# ------------------------------------------------------------
+ERROR_CODES: Dict[str, str] = {
+    "E-LOCK": "数据库被占用 (客户端未退出或定时任务在跑)",
+    "E-PERM": "目标路径没有写入权限",
+    "E-SANDBOX": "沙箱剥写拦截 (写入看似成功但未落盘)",
+    "E-NOTFOUND": "路径不存在 (源目录/备份包位置或拼写不对)",
+    "E-BADPKG": "备份包损坏或不是有效 tar.gz (传输中断)",
+    "E-CHECKSUM": "备份包 sha256 校验失败 (包被改动或写入中断)",
+    "E-JSON": "配置文件不是有效 JSON (损坏或被编辑器改坏)",
+    "E-DB": "数据库操作失败 (锁以外的 DB 层错误)",
+    "E-INTERRUPT": "用户中断 (备份可用 --resume 续传, 恢复可 rollback)",
+    "E-UNKNOWN": "未归类错误 (先 --dry-run 预检, 再按 faq 排查)",
+}
+FAQ_REF = "references/faq.md"
+
 
 class ChecksumError(Exception):
     """备份包校验失败"""
+
+
+class SandboxError(PermissionError):
+    """沙箱剥写: 写入调用成功但内容未落盘 (与 E-PERM 区分)"""
 
 
 class InterruptedError_(Exception):
@@ -118,6 +185,7 @@ class InterruptedError_(Exception):
 DB_TABLES: List[Tuple[str, str, str]] = [
     ("sessions", "id", "conversations"),
     ("session_usage", "session_id", "conversations"),
+    ("session_model_switch_events", "id", "conversations"),
     ("workspaces", "path", "conversations"),
     ("workspace_trust_decisions", "workspace_key", "conversations"),
     ("automations", "id", "automations"),
@@ -125,6 +193,8 @@ DB_TABLES: List[Tuple[str, str, str]] = [
     ("automation_runtime_state", "automation_id", "automations"),
     ("automation_delivery_outbox", "id", "automations"),
     ("buddy_snapshots", "snapshot_id", "apps"),
+    ("spaces", "id", "shared"),
+    ("local_skills", "file_path", "skills"),
     ("migration_meta", "key", "config"),
 ]
 
@@ -134,23 +204,28 @@ DB_TABLES_SKIP = {"__workbuddy_drizzle_migrations"}
 MODULES: List[Dict] = [
     {"id": "conversations", "label": "对话",
      "dirs": ["projects", "workspace", "sessions"], "files": [],
-     "tables": ["sessions", "session_usage", "workspaces", "workspace_trust_decisions"]},
+     "tables": ["sessions", "session_usage", "session_model_switch_events",
+                "workspaces", "workspace_trust_decisions"]},
     {"id": "tasks", "label": "任务",
-     "dirs": ["tasks", "plans", "todos"], "files": [], "tables": []},
+     "dirs": ["tasks", "plans", "todos", "deliverables", "brain"], "files": [],
+     "tables": []},
     {"id": "memory", "label": "记忆",
-     "dirs": ["memory", "memery", "storage/user-*"], "files": [], "tables": []},
+     "dirs": ["memory", "memery", "storage/user-*", "knowledge-file-fingerprints"],
+     "files": [], "tables": []},
     {"id": "config", "label": "配置",
-     "dirs": ["local_storage", "cli-env", "project-resources"],
-     "files": ["settings.json", "argv.json", "models.json", "user-state.json",
-               "workspace-state.json", "failover.json", ".policy-cache.json",
-               "mcp-approvals.json"],
+     "dirs": ["local_storage", "cli-env", "project-resources",
+              "assistant-display", "user-display", "templates", "repeat-flow-report"],
+     "files": ["settings.json", "argv.json", "models.json", ".policy-cache.json",
+               "mcp-approvals.json", "workspace-display-names.json",
+               "ioa-im-override.json", "sheetagent-file-paths.json",
+               "app/app-config.json"],
      "tables": ["migration_meta"]},
     {"id": "connectors", "label": "连接器",
-     "dirs": ["connectors"], "files": ["mcp.json"], "tables": []},
+     "dirs": ["connectors"], "files": ["mcp.json", ".credentials.json"], "tables": []},
     # [v3.3.0] 5.9 起专家实体全部落在 plugins/cache/experts/<slug>/<version>/，
     # plugins/ 又在 ALWAYS_EXCLUDE_TOP_DIRS 里，只写 "experts" 会漏掉 100% 的专家。
     {"id": "experts", "label": "专家",
-     "dirs": ["experts",
+     "dirs": ["experts", "credentials",
               "plugins/cache/experts",
               "plugins/marketplaces/experts",
               "plugins/marketplaces/my-experts"],
@@ -164,17 +239,18 @@ MODULES: List[Dict] = [
      "tables": ["automations", "automation_runs", "automation_runtime_state",
                 "automation_delivery_outbox"]},
     {"id": "skills", "label": "技能",
-     "dirs": ["skills"], "files": [], "tables": []},
+     "dirs": ["skills"], "files": [], "tables": ["local_skills"]},
     {"id": "artifacts", "label": "产物",
      "dirs": ["blobs", "clipboard-images", "artifact-index", "media-index",
               "file-history", "changes-index", "changes-detail",
               "file-tree-manifests", "shell-snapshots"],
      "large_dirs": ["traces"], "files": [], "tables": []},
     {"id": "shared", "label": "分享文件",
-     "dirs": ["cloudstudio-deploy-history"], "files": [], "tables": []},
+     "dirs": ["cloudstudio-deploy-history", "space-history"], "files": [],
+     "tables": ["spaces"]},
     {"id": "apps", "label": "应用",
-     "dirs": [], "large_dirs": ["app", "appearance-resources"], "files": [],
-     "tables": ["buddy_snapshots"]},
+     "dirs": [], "large_dirs": ["app", "appearance-resources", "buddy-skill-store"],
+     "files": [], "tables": ["buddy_snapshots"]},
     {"id": "assistant", "label": "助理",
      "dirs": ["user-*", "inspiration", "@uuid-dirs"],
      "files": ["BOOTSTRAP.md", "IDENTITY.md", "MEMORY.md", "USER.md", "SOUL.md"],
@@ -212,11 +288,22 @@ ALWAYS_EXCLUDE_PATTERNS = [
     "mcp-tool-list.json",                     # MCP 工具列表缓存, 启动自动重建
     "extension-registry",                     # 扩展注册表缓存
     "external-packages",
+    # --- 5.9 运行态: 迁移会污染目标端状态 ---
+    "user-state.json",                        # (*) 本机用户运行态
+    "workspace-state.json",                   # (*) 工作区窗口布局/选中态
+    "failover.json", "failover.json*",        # (*) 故障转移管道标记 (含 pid 变体)
     # --- [v3.3.0] 专家插件缓存里的机器态 ---
     ".in_use",                                # (*) pid 锁文件, 跨机无意义
     "plugins/cache/experts/*/*/.in_use",
     ".downloaded_at",                         # (*) 下载时间戳
 ]
+
+# 只迁移 personalization 子树的 App 级配置 (不迁移本机运行时开关)
+APP_CONFIG_REL = "app/app-config.json"
+APP_CONFIG_KEEP_KEYS = ("personalization",)
+
+# 需要重写 URL 编码绝对路径的索引目录 (跨机后指向失效路径)
+URI_INDEX_DIRS = ("artifact-index", "media-index", "changes-index")
 
 # 始终排除的顶层目录 (不属于任何模块且永不备份)
 ALWAYS_EXCLUDE_TOP_DIRS = {
@@ -699,24 +786,90 @@ class Progress:
             _LOG.info("    %d/%d %s (%d%%)" % (done, total, unit, done * 100 // max(total, 1)))
 
 
-def check_write_permissions(paths: List[Path]) -> None:
-    for p in paths:
-        if not p.exists():
-            continue
-        if p.is_file():
-            test_target = p.parent
-        else:
-            test_target = p
+def probe_write_dir(target: Path) -> str:
+    """探测目录是否真正可写, 返回 ok / denied / stripped
+
+    三态而非布尔: 沙箱「剥写」策略会让 write() 正常返回但内容不落盘,
+    只有读回校验才能区分「没权限」(denied) 与「被沙箱吞掉」(stripped)。
+    """
+    try:
+        _mkdir(target)
+    except OSError as e:
+        _LOG.debug("建目录失败 %s: %s" % (target, e))
+        return "denied"
+    sentinel = target / (".wbprobe-%s" % uuid.uuid4().hex[:12])
+    payload = "probe-%s" % uuid.uuid4().hex
+    try:
+        with open(fs_path(sentinel), "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
         try:
-            probe = test_target / PERMISSION_TEST_FILENAME
-            with open(fs_path(probe), "w", encoding="utf-8", newline="\n") as f:
-                f.write("ok")
-            os.remove(fs_path(probe))
-        except OSError as e:
-            _LOG.error("无写入权限: %s (%s)" % (test_target, e))
-            _LOG.error("若在 WorkBuddy 桌面端「安全沙箱」模式执行, 请在弹窗中点击「允许」,"
-                       "或切换为「完全放开」模式后重试。")
-            raise PermissionError(str(test_target))
+            got = read_text_safe(sentinel)
+        except OSError:
+            return "stripped"
+        if got != payload:
+            return "stripped"
+        return "ok"
+    except OSError as e:
+        _LOG.debug("写探测失败 %s: %s" % (target, e))
+        return "denied"
+    finally:
+        try:
+            if sentinel.exists():
+                os.remove(fs_path(sentinel))
+        except OSError:
+            pass
+
+
+def probe_write_dirs(paths: List[Path]) -> Dict[str, str]:
+    """批量探测, 返回 {目录: ok|denied|stripped}; 同目录只探测一次"""
+    out: Dict[str, str] = {}
+    for p in paths:
+        target = p.parent if p.is_file() else p
+        key = str(target)
+        if key in out:
+            continue
+        out[key] = probe_write_dir(target)
+    return out
+
+
+def check_write_permissions(paths: List[Path]) -> None:
+    """写权限预检: 区分无权限(E-PERM)与沙箱剥写(E-SANDBOX), 失败即中止"""
+    results = probe_write_dirs(paths)
+    stripped = [d for d, s in results.items() if s == "stripped"]
+    denied = [d for d, s in results.items() if s == "denied"]
+    if stripped:
+        _LOG.error("[E-SANDBOX] 写入被沙箱拦截 (文件写完读回为空): %s" % ", ".join(stripped))
+        _LOG.error("  下一步: 关闭 WorkBuddy 沙箱/切换「完全放开」模式后重跑;"
+                   " 备份与恢复均幂等, 可安全重试。详见 %s" % FAQ_REF)
+        raise SandboxError(",".join(stripped))
+    if denied:
+        _LOG.error("[E-PERM] 无写入权限: %s" % ", ".join(denied))
+        _LOG.error("  下一步: 关闭 WorkBuddy 客户端后重试; Windows 可用管理员终端;"
+                   " 确认目标目录未被杀毒软件锁定。详见 %s" % FAQ_REF)
+        raise PermissionError(",".join(denied))
+
+
+def humanize_exception(e: BaseException) -> Tuple[str, str, int]:
+    """异常 -> (错误码, 中文说明, 退出码), 供 CLI 顶层输出稳定错误码"""
+    if isinstance(e, SandboxError):
+        return "E-SANDBOX", str(e) or "沙箱剥写拦截", EXIT_PERMISSION
+    if isinstance(e, ChecksumError):
+        return "E-CHECKSUM", str(e) or "备份包校验失败", EXIT_CHECKSUM
+    if isinstance(e, InterruptedError_):
+        return "E-INTERRUPT", str(e) or "用户中断", EXIT_INTERRUPTED
+    if isinstance(e, PermissionError):
+        return "E-PERM", str(e) or "没有写入权限", EXIT_PERMISSION
+    if isinstance(e, FileNotFoundError):
+        return "E-NOTFOUND", str(e) or "路径不存在", EXIT_ERROR
+    if isinstance(e, json.JSONDecodeError):
+        return "E-JSON", str(e) or "JSON 解析失败", EXIT_ERROR
+    if isinstance(e, sqlite3.OperationalError) and "locked" in str(e).lower():
+        return "E-LOCK", str(e), EXIT_ERROR
+    if isinstance(e, sqlite3.Error):
+        return "E-DB", str(e), EXIT_ERROR
+    if isinstance(e, (tarfile.TarError, gzip.BadGzipFile)):
+        return "E-BADPKG", str(e) or "压缩包损坏", EXIT_ERROR
+    return "E-UNKNOWN", str(e), EXIT_ERROR
 
 
 # ============================================================
@@ -1179,6 +1332,11 @@ def build_manifest(wb_home: Path, opts: Dict, module_stats: Dict,
             },
         },
         "redaction": redaction_info,
+        "skipped_unreadable": {
+            "count": len(_BACKUP_SKIPPED),
+            "files": _BACKUP_SKIPPED[:BACKUP_SKIPPED_LIMIT],
+            "truncated": len(_BACKUP_SKIPPED) > BACKUP_SKIPPED_LIMIT,
+        },
         "checksums": {"algorithm": "sha256", "file": "checksums.sha256"},
         "total": {"files": total_files, "bytes": total_bytes,
                   "modules": len(module_stats)},
@@ -1439,9 +1597,18 @@ def _tar_add_bytes(tf: tarfile.TarFile, arcname: str, data: bytes) -> None:
 
 
 def _tar_add_file(tf: tarfile.TarFile, abs_path: Path, arcname: str,
-                  redact: bool) -> Tuple[str, int, bool]:
-    """添加单个文件, 返回 (sha256, size, redacted). 脱敏在内存中完成, 不改源文件."""
-    data = _read_bytes_safe(abs_path)
+                  redact: bool) -> Optional[Tuple[str, int, bool]]:
+    """添加单个文件, 返回 (sha256, size, redacted); 文件不可读时返回 None (跳过, 不中止备份).
+
+    单个文件权限/占用/编码问题只应影响该文件本身——尤其是 Windows 沙箱或杀软
+    拦截个别中文路径文件时, 之前会把整个备份直接打穿, 这里兜底为跳过并记录。
+    """
+    try:
+        data = _read_bytes_safe(abs_path)
+    except (OSError, ValueError) as e:
+        _LOG.warning("    [跳过] 不可读: %s (%s)" % (arcname, e))
+        _BACKUP_SKIPPED.append({"path": arcname, "reason": str(e)})
+        return None
     redacted = False
     if redact:
         rel_for_redact = arcname
@@ -1515,6 +1682,7 @@ def create_backup(opts: Dict) -> Optional[Path]:
                      "但请勿在此时对新机器执行恢复。")
 
     prog = Progress(6, "backup")
+    _BACKUP_SKIPPED.clear()          # 进程内多次备份 (如 selftest) 时不串数据
     resume_id = opts.get("resume")
     if resume_id:
         staging_root = wb_home / STAGING_DIRNAME / resume_id
@@ -1554,6 +1722,18 @@ def create_backup(opts: Dict) -> Optional[Path]:
     other_dirs: List[str] = []
     if include_other and "other" not in selected:
         other_dirs = list_other_dirs(wb_home, selected, include_large)
+
+    # 同一相对路径可能同时命中模块 dirs 与显式 files (如 app/app-config.json
+    # 既在 app/ 大目录内, 又单列为白名单文件), 去重避免重复打包与重复恢复
+    seen_rel: Set[str] = set()
+    for mid in list(module_plans.keys()):
+        uniq: List[Tuple[Path, str, int]] = []
+        for item in module_plans[mid]:
+            if item[1] in seen_rel:
+                continue
+            seen_rel.add(item[1])
+            uniq.append(item)
+        module_plans[mid] = uniq
 
     est_total = sum(len(v) for v in module_plans.values())
     est_bytes = sum(f[2] for v in module_plans.values() for f in v)
@@ -1632,8 +1812,11 @@ def create_backup(opts: Dict) -> Optional[Path]:
                 if redact and redact_should_omit(rel):
                     redaction_info["omitted_files"].append(rel)
                     continue
-                sha, sz, was_redacted = _tar_add_file(
+                result = _tar_add_file(
                     tf, abs_path, "modules/%s/%s" % (mid, rel), redact)
+                if result is None:
+                    continue
+                sha, sz, was_redacted = result
                 if was_redacted:
                     redaction_info["redacted_files"].append(rel)
                 mod_count += 1
@@ -1666,8 +1849,11 @@ def create_backup(opts: Dict) -> Optional[Path]:
                         if redact and redact_should_omit(rel):
                             redaction_info["omitted_files"].append(rel)
                             continue
-                        sha, sz, was_red = _tar_add_file(
+                        result = _tar_add_file(
                             tf, Path(root) / fn, "modules/other/%s" % rel, redact)
+                        if result is None:
+                            continue
+                        sha, sz, was_red = result
                         if was_red:
                             redaction_info["redacted_files"].append(rel)
                         other_count += 1
@@ -1736,6 +1922,13 @@ def create_backup(opts: Dict) -> Optional[Path]:
     rmtree_safe(staging_root)
     _LOG.info("备份完成: %s (%s, %d 文件)"
               % (final_path, human_size(final_path.stat().st_size), total_files))
+    if _BACKUP_SKIPPED:
+        _LOG.warning("[注意] 跳过 %d 个不可读文件 (权限/占用/沙箱拦截), 已记录在 manifest 的 "
+                     "skipped_unreadable 字段; 备份包本身完整可用" % len(_BACKUP_SKIPPED))
+        for it in _BACKUP_SKIPPED[:5]:
+            _LOG.warning("  - %s" % it["path"])
+        if len(_BACKUP_SKIPPED) > 5:
+            _LOG.warning("  ... 其余 %d 项见 manifest.json" % (len(_BACKUP_SKIPPED) - 5))
     if redaction_info["redacted_files"] or redaction_info["omitted_files"]:
         _LOG.info("[安全] 已脱敏 %d 个文件, 省略 %d 个敏感文件 (凭据不可还原, 目标端需重新授权)"
                   % (len(redaction_info["redacted_files"]),
@@ -2653,6 +2846,9 @@ def restore_file(src: Path, dst: Path, rel: str, ctx: RestoreContext,
     if changed:
         _LOG.warning("文件名已按 Windows 规则净化: %s -> %s"
                      % (surrogate_safe(rel_rw), surrogate_safe(dst.name)))
+    if rel_rw == APP_CONFIG_REL:
+        # App 级配置: 只合并 personalization 子树, 不整文件覆盖
+        return merge_app_config(src, dst, ctx, files_backup_dir)
     if ctx.dry_run:
         if not dst.exists():
             return "dry-created"
@@ -2765,6 +2961,11 @@ def apply_db_remapping(conn: sqlite3.Connection, ctx: RestoreContext) -> None:
     _LOG.info("    automations.cwds 映射 %d 条" % n)
     n = _remap_table_column(conn, "automation_runs", "thread_id", "source_cwd", ctx)
     _LOG.info("    automation_runs.source_cwd 映射 %d 条" % n)
+    # 5.10+ 空间 (资料库): 空间根目录也带绝对路径
+    for col in ("primary_folder_path", "create_folder_path"):
+        n = _remap_table_column(conn, "spaces", "id", col, ctx)
+        if n:
+            _LOG.info("    spaces.%s 映射 %d 条" % (col, n))
 
 
 def _select_target_user_id(conn: sqlite3.Connection) -> Optional[str]:
@@ -2937,6 +3138,146 @@ def remap_shared_json_files(wb_home: Path, ctx: RestoreContext) -> None:
         _LOG.info("    分享文件路径映射 %d 个" % n)
 
 
+_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://(.*)$", re.DOTALL)
+
+
+def _remap_uri_value(value: str, ctx: RestoreContext) -> str:
+    """重写单个 artifact URI / 路径字符串
+
+    artifact-index 里存的是 URL 编码的绝对路径, 形如
+    `file-changes://D%3A%5CUsers%5Calice%5Creport.md`; 直接做字符串替换会
+    因为编码而失配, 必须先 unquote 再 quote 回编码形态。
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    m = _SCHEME_RE.match(value)
+    if m:
+        scheme, rest = m.group(1), m.group(2)
+        raw = unquote(rest)
+        new = remap_string(raw, ctx.source_home_prefix, ctx.target_home_prefix)
+        if new == raw:
+            return value
+        # quote 保留 '/' (POSIX 原生分隔符); Windows 的反斜杠会被编码为 %5C,
+        # 与 artifact-index 原始写法一致
+        return scheme + "://" + quote(new, safe="/")
+    return remap_string(value, ctx.source_home_prefix, ctx.target_home_prefix)
+
+
+def remap_uri_indexes(wb_home: Path, ctx: RestoreContext) -> None:
+    """artifact-index / media-index / changes-index 内的 URL 编码路径重写"""
+    if ctx.dry_run or not ctx.needs_remap:
+        return
+
+    def _walk(node, counter):
+        if isinstance(node, dict):
+            return {k: (_walk(v, counter) if not isinstance(v, str)
+                        else _rw(v, counter)) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_walk(x, counter) for x in node]
+        return node
+
+    def _rw(v, counter):
+        new = _remap_uri_value(v, ctx)
+        if new != v:
+            counter[0] += 1
+        return new
+
+    files_changed = 0
+    uris_changed = 0
+    for sub in URI_INDEX_DIRS:
+        d = wb_home / sub
+        if not d.is_dir():
+            continue
+        for jf in sorted(d.rglob("*.json")):
+            counter = [0]
+            try:
+                obj = json.loads(read_text_safe(jf))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue          # 索引损坏: 原样保留, 绝不丢数据
+            new_obj = _walk(obj, counter)
+            uris_changed += counter[0]
+            if counter[0] == 0:
+                continue
+            try:
+                ensure_writable(jf)
+                tmp = jf.with_name(jf.name + ".wb-tmp")
+                write_text_lf(tmp, json.dumps(new_obj, ensure_ascii=False, indent=2))
+                os.replace(fs_path(tmp), fs_path(jf))
+                files_changed += 1
+            except OSError as e:
+                _LOG.warning("  [WARN] 索引重写失败 %s: %s" % (jf.name, e))
+    if files_changed:
+        _LOG.info("  产物索引路径映射: %d 个文件 / %d 条 URI"
+                  % (files_changed, uris_changed))
+
+
+def merge_app_config(src: Path, dst: Path, ctx: RestoreContext,
+                     files_backup_dir: Optional[Path] = None) -> str:
+    """app/app-config.json 细粒度合并: 只迁 personalization 子树
+
+    App 级配置混着两类东西: 用户个性化 (customPrompt/toneStyle) 与本机运行时
+    开关 (sandboxSafetyEnabled 等)。整文件覆盖会把别人的运行时开关带到新机器,
+    因此只按白名单键合并。
+    """
+    try:
+        src_obj = json.loads(read_text_safe(src))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return "skipped"
+    if not isinstance(src_obj, dict):
+        return "skipped"
+    payload = {k: src_obj[k] for k in APP_CONFIG_KEEP_KEYS if k in src_obj}
+    if not payload:
+        return "skipped"
+
+    dst_obj: Dict = {}
+    if dst.is_file():
+        try:
+            loaded = json.loads(read_text_safe(dst))
+            if isinstance(loaded, dict):
+                dst_obj = loaded
+        except (OSError, UnicodeDecodeError, ValueError):
+            dst_obj = {}
+
+    changed = False
+    for k, v in payload.items():
+        if k not in dst_obj:
+            dst_obj[k] = v
+            changed = True
+        elif isinstance(dst_obj.get(k), dict) and isinstance(v, dict):
+            # 子树逐键合并: 补目标缺失的自定义指令/语气, 不动目标已设值
+            cur = dst_obj[k]
+            for sk, sv in v.items():
+                if sk not in cur:
+                    cur[sk] = sv
+                    changed = True
+                elif ctx.conflict == "overwrite" and cur[sk] != sv:
+                    cur[sk] = sv
+                    changed = True
+        elif ctx.conflict == "overwrite" and dst_obj.get(k) != v:
+            dst_obj[k] = v
+            changed = True
+    if not changed:
+        return "skipped"
+    if ctx.dry_run:
+        return "dry-overwritten" if dst.exists() else "dry-created"
+
+    existed = dst.is_file()
+    if existed and ctx.journal is not None and files_backup_dir is not None:
+        bak = files_backup_dir / APP_CONFIG_REL
+        _mkdir(bak.parent)
+        shutil.copy2(fs_path(dst), fs_path(bak))
+        ctx.journal.file_overwritten(APP_CONFIG_REL, str(bak.relative_to(ctx.journal.dir)),
+                                     _file_sha(dst) or "")
+    _mkdir(dst.parent)
+    ensure_writable(dst)
+    tmp = dst.with_name(dst.name + ".wb-tmp")
+    write_text_lf(tmp, json.dumps(dst_obj, ensure_ascii=False, indent=2))
+    os.replace(fs_path(tmp), fs_path(dst))
+    if not existed and ctx.journal is not None:
+        ctx.journal.file_created(APP_CONFIG_REL, _file_sha(dst) or "")
+    return "merged"
+
+
 def _cwd_matches_current_os(cwd: str) -> bool:
     """cwd 的格式是否与当前系统一致 (Windows 盘符 vs POSIX 绝对/相对路径).
     跨平台恢复时, 源系统的路径不应在本机被创建"""
@@ -3057,6 +3398,204 @@ def validate_restore(wb_home: Path, db_path: Optional[Path] = None,
 
 
 # ============================================================
+# [S14] doctor: 导入后资产就位校验
+# ============================================================
+
+def _count_subdirs(p: Path) -> int:
+    if not p.is_dir():
+        return 0
+    try:
+        return len([d for d in p.iterdir() if d.is_dir()])
+    except OSError:
+        return 0
+
+
+def _db_scalar(db_path: Path, sql: str) -> Optional[int]:
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+        try:
+            row = conn.execute(sql).fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def build_health_report(wb_home: Path) -> Dict:
+    """逐类核对资产是否就位, 产出 X/X 项与缺失明细"""
+    checks: List[Dict] = []
+
+    def add(key, label, ok, detail, critical=False, hint=""):
+        checks.append({"key": key, "label": label, "ok": bool(ok),
+                       "detail": detail, "critical": bool(critical),
+                       "hint": "" if ok else hint})
+
+    db = wb_home / DB_MAIN
+
+    # 1 对话
+    n_sessions = _db_scalar(db, "SELECT COUNT(*) FROM sessions")
+    n_projects = _count_subdirs(wb_home / "projects")
+    add("conversations", "对话",
+        (n_sessions or 0) > 0 or n_projects > 0,
+        "%s sessions · %d projects" % (n_sessions if n_sessions is not None else "?",
+                                       n_projects),
+        critical=True,
+        hint="对话未就位: 确认备份包含 conversations 模块且恢复未中断")
+
+    # 2 技能 (兼容 skillhub 的 @命名空间/技能名 嵌套安装)
+    skills_dir = wb_home / "skills"
+    n_skills = 0
+    broken = 0
+    if skills_dir.is_dir():
+        try:
+            for d in skills_dir.iterdir():
+                if not d.is_dir() or d.name.startswith("."):
+                    continue
+                if d.name.startswith("@"):
+                    for sub in d.iterdir():
+                        if not sub.is_dir():
+                            continue
+                        if (sub / "SKILL.md").exists():
+                            n_skills += 1
+                        else:
+                            broken += 1
+                elif (d / "SKILL.md").exists():
+                    n_skills += 1
+                else:
+                    broken += 1
+        except OSError:
+            pass
+    add("skills", "技能",
+        n_skills > 0 and broken == 0,
+        "%d 个%s" % (n_skills, (" · %d 个缺 SKILL.md" % broken) if broken else ""),
+        hint="技能缺失或损坏: 重装对应技能, 或从备份包 modules/skills 补拷")
+
+    # 3 记忆
+    mem_files = []
+    for sub in ("memory", "memery"):
+        d = wb_home / sub
+        if d.is_dir():
+            try:
+                mem_files += [f for f in d.glob("*_memory.md")]
+            except OSError:
+                pass
+    has_root_mem = (wb_home / "MEMORY.md").is_file()
+    add("memory", "记忆",
+        bool(mem_files) or has_root_mem,
+        "%d 个账号记忆%s" % (len(mem_files), " · 根级 MEMORY.md" if has_root_mem else ""),
+        hint="记忆未就位: 检查包内 memory/ 与根级 MEMORY.md")
+
+    # 4 助理身份
+    ident = [n for n in ("SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md")
+             if (wb_home / n).is_file()]
+    add("assistant", "助理", len(ident) >= 3,
+        "%d/4 件 (%s)" % (len(ident), ", ".join(ident) or "无"),
+        critical=True,
+        hint="人格/身份文件缺失: 恢复 assistant 模块")
+
+    # 5 配置
+    cfg = wb_home / "settings.json"
+    add("config", "配置", cfg.is_file(),
+        "settings.json%s" % (" 就位" if cfg.is_file() else " 缺失"),
+        hint="配置缺失: 恢复 config 模块 (settings.json/models.json)")
+
+    # 6 连接器
+    n_conn = _count_subdirs(wb_home / "connectors")
+    has_mcp = (wb_home / "mcp.json").is_file()
+    add("connectors", "连接器", n_conn > 0 or has_mcp,
+        "%d 个连接器目录%s" % (n_conn, " · mcp.json" if has_mcp else ""),
+        hint="连接器未就位: 恢复 connectors 模块后在面板重新授权")
+
+    # 7 专家
+    n_exp = _count_subdirs(wb_home / "experts")
+    add("experts", "专家", True, "%d 个自定义专家" % n_exp)
+
+    # 8 定时任务
+    n_auto_dir = _count_subdirs(wb_home / "automations")
+    n_auto_db = _db_scalar(db, "SELECT COUNT(*) FROM automations")
+    add("automations", "定时任务",
+        n_auto_dir > 0 or (n_auto_db or 0) > 0 or n_auto_db is None,
+        "%d 个配置目录 · DB %s 条" % (n_auto_dir,
+                                      n_auto_db if n_auto_db is not None else "?"),
+        hint="定时任务未就位: 恢复 automations 模块 (配置目录+DB 表需同时到)")
+
+    # 9 产物索引
+    n_art = _count_subdirs(wb_home / "artifact-index") or len(
+        list((wb_home / "artifact-index").glob("*.json"))
+        if (wb_home / "artifact-index").is_dir() else [])
+    add("artifacts", "产物索引", True, "%d 条" % n_art)
+
+    # 10 工作区目录可用性
+    missing_cwd = 0
+    total_cwd = 0
+    if db.is_file():
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+            try:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+                sql = "SELECT cwd FROM sessions" + (
+                    " WHERE deleted_at IS NULL" if "deleted_at" in cols else "")
+                for (cwd,) in conn.execute(sql):
+                    if cwd:
+                        total_cwd += 1
+                        if not Path(cwd).is_dir():
+                            missing_cwd += 1
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+    add("workspaces", "工作区",
+        missing_cwd == 0,
+        "%d/%d 可打开" % (total_cwd - missing_cwd, total_cwd) if total_cwd else "无会话工作目录",
+        hint="部分工作区目录不存在: 用 --auto-map 重跑恢复, 或手工建目录")
+
+    total = len(checks)
+    present = sum(1 for c in checks if c["ok"])
+    critical_fail = [c for c in checks if c["critical"] and not c["ok"]]
+    if present == total:
+        verdict = "all-present"
+    elif critical_fail:
+        verdict = "broken"
+    else:
+        verdict = "degraded"
+
+    return {
+        "wb_home": str(wb_home),
+        "verdict": verdict,
+        "present": present,
+        "total": total,
+        "checks": checks,
+        "missing": [c["key"] for c in checks if not c["ok"]],
+    }
+
+
+def cmd_doctor(opts: Dict) -> int:
+    wb_home: Path = opts["wb_home"]
+    rep = build_health_report(wb_home)
+    if opts.get("json"):
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        mark = {"all-present": "✓", "degraded": "!", "broken": "✗"}[rep["verdict"]]
+        _LOG.info("%s 资产校验: %d/%d 项就位 (%s)"
+                  % (mark, rep["present"], rep["total"], rep["verdict"]))
+        for c in rep["checks"]:
+            _LOG.info("  [%s] %-6s %s" % ("✓" if c["ok"] else "!",
+                                          c["label"], c["detail"]))
+        bars = [c for c in rep["checks"] if not c["ok"]]
+        if bars:
+            _LOG.info("")
+            for c in bars:
+                _LOG.warning("  [!] %s — %s" % (c["label"], c["hint"]))
+            _LOG.info("  修复后重跑: wb-migrate doctor")
+        else:
+            _LOG.info("  全部资产已就位, 可直接重启 WorkBuddy")
+    return EXIT_OK if rep["verdict"] == "all-present" else EXIT_ERROR
+
+
+# ============================================================
 # [S5/S7/S9/S10] 恢复编排
 # ============================================================
 
@@ -3092,7 +3631,7 @@ def restore_backup(archive: Path, opts: Dict) -> int:
         _LOG.error("备份包不存在: %s" % archive)
         return EXIT_ERROR
 
-    prog = Progress(9, "restore")
+    prog = Progress(10, "restore")
     prog.phase("校验备份包完整性")
     vres = verify_archive(archive)
     if not vres["ok"]:
@@ -3171,7 +3710,14 @@ def restore_backup(archive: Path, opts: Dict) -> int:
         else:
             shutil.copy2(fs_path(src_db), fs_path(shadow_db))
     else:
-        check_write_permissions([wb_home])
+        prog.phase("写入预检 (沙箱剥写探测)")
+        probe_targets = [wb_home]
+        for rel in ("skills", "projects", "memory", "connectors",
+                    "automations", "experts", HISTORY_DIRNAME):
+            d = wb_home / rel
+            if d.is_dir():
+                probe_targets.append(d)
+        check_write_permissions(probe_targets)
         _mkdir(wb_home)
 
     # ---- pre-restore 快照 + 回滚日志 ----
@@ -3297,6 +3843,7 @@ def restore_backup(archive: Path, opts: Dict) -> int:
             conn.close()
         remap_project_dirs(wb_home, src_db, ctx)
         remap_shared_json_files(wb_home, ctx)
+        remap_uri_indexes(wb_home, ctx)
     else:
         _LOG.info("  未启用 --auto-map (跨平台/跨账号恢复建议启用)")
 
@@ -3926,6 +4473,102 @@ def run_selftest(opts: Dict) -> int:
             assert left.get(UB) == 1, "stash 模式未还原 B 的会话: %s" % left
             return "overwrite 生效, stash 隔离=%s" % list(left.values())
         _st_case("C18 冲突策略与数据库模式", results, c18)
+
+        # C19 预设档案
+        def c19():
+            lite = PROFILES["lite"]
+            assert lite["include_large"] is False
+            assert "artifacts" not in lite["modules"], "lite 不应含产物大模块"
+            assert PROFILES["full"]["include_large"] is True
+            assert resolve_modules(lite["modules"]) == \
+                [m for m in MODULE_IDS if m in set(lite["modules"])]
+            assert resolve_modules(None) == list(MODULE_IDS)
+            return "lite=%d 模块 / full 含大目录 / 缺省=全部" % len(lite["modules"])
+        _st_case("C19 --profile 预设解析", results, c19)
+
+        # C20 沙箱剥写预检
+        def c20():
+            d = root / "probe_dir" / "nested"
+            assert probe_write_dir(d) == "ok", "正常目录应判为可写"
+            assert d.is_dir(), "预检应自动建目录"
+            left = list(d.glob(".wbprobe-*"))
+            assert not left, "探测哨兵未清理: %s" % left
+            res = probe_write_dirs([d])
+            assert list(res.values()) == ["ok"], res
+            try:
+                check_write_permissions([d])
+            except (PermissionError, SandboxError) as e:
+                raise AssertionError("可写目录被误判: %s" % e)
+            return "写后读回 ok, 哨兵已清理"
+        _st_case("C20 沙箱剥写预检", results, c20)
+
+        # C21 artifact-index URL 编码路径重写
+        def c21():
+            home = root / "idx_home"
+            idx = home / "artifact-index"
+            _mkdir(idx)
+            src_home = "/Users/oldsuer"
+            target = "/Users/newuser"
+            f = idx / "s1.json"
+            write_text_lf(f, json.dumps({
+                "sessionId": "s1",
+                "cwd": src_home + "/proj",
+                "items": [{"uri": "file-changes://%s/proj/report.md"
+                                    % quote(src_home, safe="")}],
+            }, ensure_ascii=False))
+            ctx = RestoreContext(home, {"source": {"home_prefix": src_home}},
+                                 {"auto_map": True})
+            ctx.target_home_prefix = target
+            ctx.detect()
+            assert ctx.needs_remap, "跨用户名应判定需要映射"
+            remap_uri_indexes(home, ctx)
+            obj = read_json(f)
+            uri = obj["items"][0]["uri"]
+            assert uri.startswith("file-changes://"), uri
+            assert unquote(uri.split("://", 1)[1]) == target + "/proj/report.md", uri
+            assert obj["cwd"] == target + "/proj", obj["cwd"]
+            return "URI 编码路径与 cwd 均已重写"
+        _st_case("C21 产物索引路径重写", results, c21)
+
+        # C22 app-config 仅合并 personalization
+        def c22():
+            home = root / "cfg_home"
+            _mkdir(home / "app")
+            src_f = home / "incoming-app-config.json"
+            dst_f = home / APP_CONFIG_REL
+            write_text_lf(src_f, json.dumps({
+                "personalization": {"customPrompt": "用中文回答"},
+                "sandboxSafetyEnabled": False,
+            }, ensure_ascii=False))
+            write_text_lf(dst_f, json.dumps({
+                "personalization": {"toneStyle": "warm"},
+                "sandboxSafetyEnabled": True,
+            }, ensure_ascii=False))
+            ctx = RestoreContext(home, {}, {"conflict": "merge"})
+            act = merge_app_config(src_f, dst_f, ctx)
+            got = read_json(dst_f)
+            assert act == "merged", act
+            assert got["sandboxSafetyEnabled"] is True, "本机运行时开关被覆盖"
+            assert got["personalization"] == {"customPrompt": "用中文回答",
+                                              "toneStyle": "warm"}, got["personalization"]
+            ctx2 = RestoreContext(home, {}, {"conflict": "overwrite"})
+            merge_app_config(src_f, dst_f, ctx2)
+            got2 = read_json(dst_f)
+            assert got2["personalization"]["customPrompt"] == "用中文回答"
+            assert got2["sandboxSafetyEnabled"] is True
+            return "只迁 personalization, 运行时开关不动"
+        _st_case("C22 app-config 细粒度合并", results, c22)
+
+        # C23 doctor 资产报告
+        def c23():
+            rep = build_health_report(src)
+            assert rep["total"] >= 8, rep["total"]
+            assert rep["verdict"] in ("all-present", "degraded", "broken"), rep["verdict"]
+            assert len(rep["checks"]) == rep["total"]
+            keys = {c["key"] for c in rep["checks"]}
+            assert {"conversations", "skills", "memory", "assistant"} <= keys, keys
+            return "%d 项, verdict=%s" % (rep["total"], rep["verdict"])
+        _st_case("C23 doctor 资产就位报告", results, c23)
 
     finally:
         try:
@@ -5067,7 +5710,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("backup", help="创建备份包")
     sp.add_argument("-o", "--output", default=None, help="输出目录 (默认当前目录)")
-    sp.add_argument("--modules", default=None, help="仅备份指定模块 (逗号分隔)")
+    sp.add_argument("--profile", choices=["lite", "full", "backup"], default=None,
+                    help="预设档案: lite=核心资产快迁 full=完整搬家(含大目录) backup=本机归档")
+    sp.add_argument("--modules", default=None, help="仅备份指定模块 (逗号分隔, 覆盖 --profile)")
     sp.add_argument("--exclude-modules", default=None, help="排除指定模块")
     sp.add_argument("--exclude", action="append", default=[],
                     help="排除路径 glob (相对 ~/.workbuddy, 可多次)")
@@ -5093,6 +5738,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, helpstr in (("restore", "恢复备份包"), ("migrate", "迁移 (同 restore)")):
         sp = sub.add_parser(name, help=helpstr)
         sp.add_argument("archive", help="备份包路径")
+        sp.add_argument("--profile", choices=["auto", "lite", "full"], default=None,
+                        help="预设档案: auto=零配置(自动映射) lite=仅核心模块 full=全部")
         sp.add_argument("--conflict", choices=["merge", "overwrite", "rename"],
                         default="merge",
                         help="冲突策略: merge=跳过已有(默认) overwrite=覆盖 rename=改名导入")
@@ -5114,6 +5761,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("accounts", help="列出本机账号 (同设备多账号切换)")
     sp.add_argument("--json", action="store_true", help="输出 JSON")
+
+    sp = sub.add_parser("doctor", help="导入后资产就位校验 (X/X 项)")
+    sp.add_argument("--json", action="store_true", help="输出 JSON 报告")
 
     sp = sub.add_parser("switch", help="同设备多账号切换 (Account A -> B)")
     sp.add_argument("--to", required=True, metavar="USER_ID", help="目标账号 user_id")
@@ -5180,19 +5830,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd_modules(args.json)
             return EXIT_OK
         if args.command == "backup":
+            prof = PROFILES.get(args.profile) if args.profile else None
+            prof_mods = (prof or {}).get("modules")
             opts = {
                 "wb_home": wb_home,
-                "modules": resolve_modules(_split_list(args.modules),
+                "modules": resolve_modules(_split_list(args.modules) or prof_mods,
                                            _split_list(args.exclude_modules)),
                 "output": Path(args.output).expanduser() if args.output else Path.cwd(),
                 "exclude_patterns": list(args.exclude),
-                "include_large": args.include_large,
+                "include_large": bool(args.include_large or (prof or {}).get("include_large")),
                 "include_other": args.include_other,
                 "include_self": args.include_self,
                 "redact": not args.no_redact,
                 "level": max(1, min(9, args.level)),
                 "dry_run": args.dry_run,
                 "resume": args.resume,
+                "profile": args.profile,
             }
             create_backup(opts)
             return EXIT_OK
@@ -5203,20 +5856,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command in ("restore", "migrate"):
             if args.command == "migrate":
                 _LOG.info("[提示] migrate 为 restore 的别名")
+            prof = PROFILES.get(args.profile) if args.profile else None
+            rmods = _split_list(args.modules)
+            if rmods is None and prof and prof.get("modules"):
+                rmods = prof["modules"]      # lite: 只恢复核心模块
             opts = {
                 "wb_home": wb_home,
                 "archive": Path(args.archive).expanduser(),
                 "conflict": args.conflict,
-                "restore_modules": _split_list(args.modules),
+                "restore_modules": rmods,
                 "dry_run": args.dry_run,
-                "auto_map": args.auto_map,
+                "auto_map": bool(args.auto_map or (prof or {}).get("auto_map")),
                 "target_user_id": args.target_user_id,
                 "no_backup": args.no_backup,
                 "allow_unknown": args.allow_unknown,
                 "all_tables": args.all_tables,
                 "create_missing_tables": args.create_missing_tables,
+                "profile": args.profile,
             }
             return restore_backup(opts["archive"], opts)
+        if args.command == "doctor":
+            return cmd_doctor({"wb_home": wb_home, "json": args.json})
         if args.command == "accounts":
             return cmd_accounts({"wb_home": wb_home, "json": args.json})
         if args.command == "switch":
@@ -5243,28 +5903,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  "prune": args.prune, "keep": args.keep})
         parser.print_help()
         return EXIT_ERROR
-    except ChecksumError as e:
-        _LOG.error("[校验失败] %s" % e)
-        return EXIT_CHECKSUM
-    except PermissionError as e:
-        _LOG.error("[权限不足] %s" % e)
-        return EXIT_PERMISSION
-    except InterruptedError_ as e:
-        _LOG.error("[中断] %s" % e)
-        _LOG.error("备份中断: staging 已保留, 可用 --resume <BACKUP_ID> 续传; "
-                   "恢复中断: 可用 rollback --latest 撤销已应用的改动")
-        return EXIT_INTERRUPTED
-    except FileNotFoundError as e:
-        _LOG.error("[错误] %s" % e)
-        return EXIT_ERROR
+    except SystemExit:
+        raise
     except KeyboardInterrupt:
-        _LOG.error("[中断] 用户终止")
+        _LOG.error("[E-INTERRUPT] 用户终止")
+        _LOG.error("  备份中断: 用 --resume <BACKUP_ID> 续传; 恢复中断: rollback --latest 撤销")
         return EXIT_INTERRUPTED
-    except Exception as e:
-        import traceback
-        _LOG.error("[错误] %s" % e)
-        _LOG.debug(traceback.format_exc())
-        return EXIT_ERROR
+    except BaseException as e:
+        code, msg, rc = humanize_exception(e)
+        if code == "E-UNKNOWN":
+            import traceback
+            _LOG.debug(traceback.format_exc())
+        _LOG.error("[%s] %s" % (code, msg))
+        if code == "E-INTERRUPT":
+            _LOG.error("  备份中断: 用 --resume <BACKUP_ID> 续传; 恢复中断: rollback --latest 撤销")
+        elif code in ERROR_CODES:
+            _LOG.error("  速查: %s 「按错误码速查」表 (%s)" % (FAQ_REF, ERROR_CODES[code]))
+        return rc
 
 
 if __name__ == "__main__":

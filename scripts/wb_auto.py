@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb-migrate v3.3.0 / wb_auto.py — 免手动点击的自动恢复编排器 (Windows)
+"""wb-migrate v3.4.0 / wb_auto.py — 免手动点击的自动恢复编排器 (Windows)
 
 痛点: Windows 下 WorkBuddy 运行时 workbuddy.db 被进程锁住, 恢复会被
 EXIT_PERMISSION(3) 直接拒绝。传统做法是「手动退出 → 手动双击 bat」,
@@ -265,7 +265,7 @@ def pipeline(params: dict) -> int:
     _LOG_FILE = log_path
 
     _log("=" * 62)
-    _log("wb-migrate 自动恢复 (v3.3.0)")
+    _log("wb-migrate 自动恢复 (v3.4.0)")
     _log("包: %s" % params["pkg"])
     _log("模块: %s" % params["modules"])
     _log("=" * 62)

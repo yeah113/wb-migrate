@@ -1,18 +1,22 @@
-# wb-migrate — WorkBuddy 全局备份与迁移工具 v3.3.0
+# wb-migrate — WorkBuddy 全局备份与迁移工具 v3.4.0
 
-> 适配国内版 WorkBuddy **5.6 – 5.9**（本机 5.9.0 实测）；支持全量与按模块选择性导出、三种冲突策略、自动快照回滚、敏感信息脱敏、跨平台（macOS / Windows / Linux）迁移、断点续传；兼容读取 v1/v2 旧备份包。
->
-> **v3.3 新增**：`experts` 模块补齐 `plugins/cache/experts`（5.9 专家实体的真实存放位置）并新增插件注册表合并；新增 `scripts/wb_auto.py` —— Windows 免手动自动恢复（注册看门狗，退出 WorkBuddy 即自动恢复、结束后自动重开）；新增跨平台启动器 `scripts/wb.py`（三端统一入口）；Windows 编码与不可读文件加固。
+> 适配国内版 WorkBuddy **5.6 – 5.12**（本机 5.12.3 实测）；支持全量与按模块选择性导出、三种冲突策略、自动快照回滚、敏感信息脱敏、跨平台（macOS / Windows / Linux）迁移、断点续传；兼容读取 v1/v2 旧备份包。
 >
 > **v3.2 新增**：同设备多账号切换（`accounts` / `switch`）——按账号维度隔离存储，切走即切片、切回即还原，支持三种同名配置策略与三种数据库模式，切换前自动备份、失败自动回滚。
 >
-> 入口：三端统一 `python3 scripts/wb.py <命令>`（自动检查 Python 3.9+、强制 UTF-8、原样透传参数与退出码）。仓库版另附 `wb-migrate.sh` / `wb-migrate.bat` 两个薄封装，**SkillHub 分发包不含它们**（市场不接受 `.bat`）。`compat` 输出环境兼容性报告，`selftest` 在任意平台跑 18 项端到端一致性用例。
+> **v3.3 新增**：`experts` 模块补齐 `plugins/cache/experts`（5.9 专家实体的真实存放位置）并新增插件注册表合并；新增 `scripts/wb_auto.py` —— Windows 免手动自动恢复（注册看门狗，退出 WorkBuddy 即自动恢复、结束后自动重开）；新增跨平台启动器 `scripts/wb.py`（三端统一入口）；Windows 编码与不可读文件加固。
+>
+> **v3.4 新增**：`--profile lite|full|backup|auto` 预设档案、`doctor` 导入后资产就位校验（X/X 项）、沙箱剥写预检（写后读回）、稳定错误码 `E-LOCK/E-PERM/E-SANDBOX…`、`artifact-index` 的 URL 编码路径重写、`app-config` 仅迁移 personalization 子树、5.10+ 新表覆盖（`spaces`/`local_skills`/`session_model_switch_events`）。
+>
+> 入口：三端统一 `python3 scripts/wb.py <命令>`（自动检查 Python 3.9+、强制 UTF-8、原样透传参数与退出码）。仓库版另附 `wb-migrate.sh` / `wb-migrate.bat` 两个薄封装，**SkillHub 分发包不含它们**（市场不接受 `.bat`）。`compat` 输出环境兼容性报告，`selftest` 在任意平台跑 23 项端到端一致性用例。
 
 ---
 
 ## 目录
 
 - [快速开始](#快速开始)
+- [预设档案与资产校验](#预设档案与资产校验)
+- [错误码速查](#错误码速查)
 - [模块清单](#模块清单)
 - [备份包结构](#备份包结构)
 - [导出与导入完整步骤](#导出与导入完整步骤)
@@ -42,6 +46,7 @@ wb-migrate 是自定义 WorkBuddy skill。安装方式：
 2. 发布安装：通过 Skill Marketplace 分发
 
 核心脚本：`~/.workbuddy/skills/wb-migrate/scripts/wb_migrate.py`（单文件，仅 Python 标准库，3.9+）
+入口脚本：`scripts/wb.py`（推荐，三端统一）/ `wb_migrate.py`（直接调用）/ `scripts/wb_auto.py`（Windows 自动恢复）
 
 ### 基本用法
 
@@ -52,18 +57,70 @@ PY=~/.workbuddy/skills/wb-migrate/scripts/wb_migrate.py
 
 python3 $PY scan                                    # 扫描数据概览
 python3 $PY modules                                 # 列出 12 个模块
-python3 $PY backup  -o ~/Desktop                    # 全量备份（默认脱敏）
+python3 $PY backup  -o ~/Desktop --profile lite      # 预设：核心资产快迁（约 850MB）
+python3 $PY backup  -o ~/Desktop --profile full      # 预设：完整搬家（含 app/traces）
+python3 $PY backup  -o ~/Desktop                    # 全量备份（默认脱敏，等价 backup profile）
 python3 $PY backup  -o ~/Desktop --modules skills,memory   # 按模块备份
 python3 $PY info    <pkg.tar.gz> --verify           # 查看信息并校验 sha256
 python3 $PY verify  <pkg.tar.gz>                    # 仅校验
 python3 $PY restore <pkg.tar.gz> --dry-run          # 影子恢复预览（零写入）
+python3 $PY restore <pkg.tar.gz> --profile auto      # 预设：自动映射 + 包内全部模块
 python3 $PY restore <pkg.tar.gz>                    # 恢复（merge，不覆盖已有）
 python3 $PY restore <pkg.tar.gz> --conflict overwrite --auto-map
+python3 $PY doctor                                  # 导入后资产就位校验（X/X 项）
 python3 $PY rollback --list                         # 列出可回滚记录
 python3 $PY rollback --latest                       # 撤销最近一次恢复
 ```
 
-入口统一用 `python3 scripts/wb.py <命令>`，macOS / Windows / Linux 同一条命令（`wb.py` 只做解释器检查、编码兜底与参数透传）。仓库版另附 `wb-migrate.sh` / `wb-migrate.bat` 两个薄封装，功能等价，**SkillHub 分发的技能包不含这两个文件**。
+macOS/Linux 可用 `python3 scripts/wb.py <命令>`（推荐）或 `wb-migrate.sh`，Windows 用 `python scripts\wb.py <命令>` 或 `wb-migrate.bat`（均为参数透传）。
+
+---
+
+## 预设档案与资产校验
+
+### `--profile`：免拼参数
+
+| profile | 端 | 模块 | 大目录 | 自动映射 | 用途 |
+|---------|----|------|--------|----------|------|
+| `lite` | backup / restore | 9 个核心模块（不含 artifacts/shared/apps） | 否 | 是 | 换电脑快速搬，包体小 |
+| `full` | backup / restore | 全部 12 个 | 是 | 是 | 完整搬家（含 app/traces） |
+| `backup` | backup | 全部 12 个 | 否 | — | 本机归档 |
+| `auto` | restore | 包内全部 | — | 是 | 目标端零配置（推荐） |
+
+显式 `--modules` 优先级高于 `--profile`；`--include-large` 可单独叠加。
+
+### `doctor`：导入后资产就位校验
+
+```bash
+python3 $PY doctor            # 人读: ✓ 资产校验: 10/10 项就位 (all-present)
+python3 $PY doctor --json     # 机读: verdict / present / total / checks[] / missing[]
+```
+
+10 项检查：对话（sessions + projects）、技能（含 `@命名空间/技能名` 嵌套安装）、记忆、助理身份、配置、连接器、专家、定时任务、产物索引、工作区可打开率。
+
+- `verdict=all-present` → 退出码 0
+- `verdict=degraded`（非关键项缺失，如技能未装）→ 退出码 1
+- `verdict=broken`（关键项缺失：对话/助理身份）→ 退出码 1
+
+---
+
+## 错误码速查
+
+所有失败的首行都带稳定错误码，可直接检索本表（完整版见 `references/faq.md`）：
+
+| 错误码 | 含义 | 一条命令解法 |
+|--------|------|--------------|
+| `E-LOCK` | 数据库被占用 | 完全退出 WorkBuddy（含托盘）后重跑 |
+| `E-PERM` | 目标路径无写权限 | 关闭客户端重试 / Windows 用管理员终端 |
+| `E-SANDBOX` | 沙箱剥写（写完读回为空） | 关闭沙箱或切「完全放开」模式后重跑 |
+| `E-NOTFOUND` | 路径不存在 | 检查包路径，或用 `--source auto` 让工具探测 |
+| `E-BADPKG` | 包损坏/非法 tar.gz | 重新导出；比对源/目标文件大小 |
+| `E-CHECKSUM` | sha256 校验失败 | 重新传输；`info --verify` 定位坏文件 |
+| `E-JSON` | 配置 JSON 损坏 | 从 `<name>.bak-<时间戳>` 恢复 |
+| `E-DB` | DB 层错误 | 退出客户端重跑；仍失败看 faq「DB 索引损坏」 |
+| `E-INTERRUPT` | 用户中断 | 备份 `--resume <ID>`；恢复 `rollback --latest` |
+
+> 备份与恢复均幂等：被拦/中断后关闭沙箱或退出客户端重跑即可，不会重复写入脏数据。
 
 ---
 
@@ -71,23 +128,25 @@ python3 $PY rollback --latest                       # 撤销最近一次恢复
 
 | 模块 id | 名称 | 包含目录/文件（相对 `~/.workbuddy`） | 数据库表 |
 |---------|------|--------------------------------------|----------|
-| `conversations` | 对话 | `projects/`、`workspace/`、`sessions/` | sessions、session_usage、workspaces、workspace_trust_decisions |
-| `tasks` | 任务 | `tasks/`、`plans/`、`todos/` | — |
-| `memory` | 记忆 | `memory/`、`memery/`、`storage/user-*/` | — |
-| `config` | 配置 | `local_storage/`、`cli-env/`、`project-resources/` + `settings.json`、`argv.json`、`models.json`、`user-state.json`、`workspace-state.json`、`failover.json`、`.policy-cache.json`、`mcp-approvals.json` | migration_meta |
-| `connectors` | 连接器 | `connectors/`（凭据脱敏）+ `mcp.json` | — |
-| `experts` | 专家 | `experts/` + `expert-history.json` | — |
+| `conversations` | 对话 | `projects/`、`workspace/`、`sessions/` | sessions、session_usage、session_model_switch_events、workspaces、workspace_trust_decisions |
+| `tasks` | 任务 | `tasks/`、`plans/`、`todos/`、`deliverables/`、`brain/` | — |
+| `memory` | 记忆 | `memory/`、`memery/`、`storage/user-*/`、`knowledge-file-fingerprints/` | — |
+| `config` | 配置 | `local_storage/`、`cli-env/`、`project-resources/`、`assistant-display/`、`user-display/`、`templates/`、`repeat-flow-report/` + `settings.json`、`argv.json`、`models.json`、`.policy-cache.json`、`mcp-approvals.json`、`workspace-display-names.json`、`ioa-im-override.json`、`sheetagent-file-paths.json`、`app/app-config.json`（仅 personalization 子树） | migration_meta |
+| `connectors` | 连接器 | `connectors/`（凭据脱敏）+ `mcp.json`、`.credentials.json` | — |
+| `experts` | 专家 | `experts/`、`credentials/`、**`plugins/cache/experts/`、`plugins/marketplaces/experts/`、`plugins/marketplaces/my-experts/`** + `expert-history.json`、`plugins/installed_plugins.json`、`plugins/configured-plugins.json`、`plugins/known_marketplaces.json` | — |
 | `automations` | 定时任务 | `automations/`、`automation-backups/` | automations、automation_runs、automation_runtime_state、automation_delivery_outbox |
-| `skills` | 技能 | `skills/`（默认排除 wb-migrate 自身，`--include-self` 放行） | — |
+| `skills` | 技能 | `skills/`（默认排除 wb-migrate 自身，`--include-self` 放行） | local_skills |
 | `artifacts` | 产物 | `blobs/`、`clipboard-images/`、`artifact-index/`、`media-index/`、`file-history/`、`changes-index/`、`changes-detail/`、`file-tree-manifests/`、`shell-snapshots/`（`traces/` 为 large 默认排除） | — |
-| `shared` | 分享文件 | `cloudstudio-deploy-history/`（含 shareLink） | — |
-| `apps` | 应用 | `app/`、`appearance-resources/`（large，`--include-large`） | buddy_snapshots |
-| `assistant` | 助理 | `user-<uuid>-<nanoid>/`（SOUL/IDENTITY/USER/MEMORY/BOOTSTRAP.md + workspace-state.json）、`inspiration/` + 根级五件套 | — |
+| `shared` | 分享文件 | `cloudstudio-deploy-history/`（含 shareLink）、`space-history/` | spaces |
+| `apps` | 应用 | `app/`、`appearance-resources/`、`buddy-skill-store/`（large，`--include-large`） | buddy_snapshots |
+| `assistant` | 助理 | `user-<uuid>-<nanoid>/`（SOUL/IDENTITY/USER/MEMORY/BOOTSTRAP.md）、`inspiration/` + 根级五件套 | — |
 
 - 始终排除：`binaries/`(1.6GB)、`plugins/`、`logs/`、`cache/`、`chrome-devtools-profile/`、`skills-marketplace/`、`connectors-marketplace/`、`security/`、`extensions/`、`*-wal`/`*-shm`、`.DS_Store`、`__pycache__`
-- large 目录（`--include-large` 纳入）：`traces/`、`app/`、`appearance-resources/`
+- 跨机有害的机器态（v3.3 起明确排除）：`desktop_conversation_migrated`、`.migration-history/`、`.workbuddy-sqlite-migrations/`、`epoch-marker-*.json`、`user-state.json`、`workspace-state.json`、`failover.json*`、`usage-log.json`、`tencent-docs-engine.port`
+- large 目录（`--include-large` 纳入）：`traces/`、`app/`、`appearance-resources/`、`buddy-skill-store/`
 - 未归类目录：`--include-other` 纳入；`--exclude <glob>` 追加排除（优先级最高）
 - 选择性备份时包内仍保留**完整** workbuddy.db 快照，恢复阶段按模块过滤合并的表（`--all-tables` 覆盖）
+- 复合主键表（`space_folders`、`session_turn_interruptions`）暂不合并（行级 pk 判定不支持复合键）
 
 ---
 
@@ -121,7 +180,7 @@ wb-backup-{user}-{host}-{时间戳}.tar.gz
 ```json
 {
   "format_version": 3,
-  "tool_version": "3.3.0",
+  "tool_version": "3.4.0",
   "backup_id": "20261022-115904-0001",
   "platform": {"os": "Darwin", "username": "li", "home": "/Users/li", "path_sep": "/"},
   "source": {"home_prefix": "/Users/li", "user_ids": ["969f…", "de4e…"]},
@@ -386,9 +445,9 @@ rollback --prune --keep 5       # 清理历史快照（默认保留 5 个）
 
 | 项目 | 支持范围 | 实测情况 |
 |------|----------|----------|
-| **WorkBuddy（国内版）** | **5.6.0 – 5.9.0** 完整支持 | **5.9.0** 本机全量备份 100.3MB / 2494 文件 + 恢复 + 回滚通过 |
+| **WorkBuddy（国内版）** | **5.6.0 – 5.12.3** 完整支持 | **5.12.3** 本机 `doctor` 10/10、`selftest` 23/23、子集备份 19.7MB / 485 文件 + 恢复 + 回滚通过 |
 | | 5.0 – 5.5（legacy） | 可备份；恢复到新版按列交集处理，输出 WARN 不阻断 |
-| | ≥ 5.9.1（newer） | 正常备份；因目录可能新增，恢复后建议人工抽查，输出 WARN 不阻断 |
+| | > 5.12.3（newer） | 正常备份；因目录可能新增，恢复后建议人工抽查，输出 WARN 不阻断 |
 | | < 5.0（too-old） | 仅建议备份留存，`restore` 会给出阻断性提示 |
 | **备份包格式** | v3（本次产物），可读 v1 / v2 旧包 | 旧包自动合成清单（legacy 模式） |
 | **Python** | 3.9 – 3.13（**仅标准库，零第三方依赖，无需 pip install**） | 3.13.12 实测；代码不使用 `match` / `X\|Y` 等 3.10+ 语法 |
@@ -397,12 +456,12 @@ rollback --prune --keep 5       # 清理历史快照（默认保留 5 个）
 | **Linux** | Ubuntu 20.04+ / 内核 4.15+（best-effort） | 未实机验证，路径与安全策略走通用分支 |
 | **文件系统** | NTFS / APFS（默认大小写不敏感）/ ext4 均可 | 大小写不敏感时自动走 rename 兜底 |
 
-版本判定由常量集中定义：`WB_MIN_VERSION=5.6.0`、`WB_TARGET_VERSION=5.9.0`、
+版本判定由常量集中定义：`WB_MIN_VERSION=5.6.0`、`WB_TARGET_VERSION=5.12.3`、
 `PY_MIN_VERSION=(3,9)`、`WINDOWS_MIN_BUILD=17763`。
 
 版本检测顺序（三路兜底，任一失败都不影响主流程）：
 
-1. `~/.workbuddy/startup-seed-version.json` → `appVersion`（**三平台一致**，本机读出 `5.9.0`）
+1. `~/.workbuddy/startup-seed-version.json` → `appVersion`（**三平台一致**，本机读出 `5.12.3`）
 2. 应用安装目录内的 Electron `package.json`
    - Windows：`%LOCALAPPDATA%\Programs\WorkBuddy\...`、`%LOCALAPPDATA%\WorkBuddy\app-<ver>\resources\app\package.json`（Squirrel 更新目录一并探测）
    - macOS：`/Applications/WorkBuddy.app/Contents/Resources/app/package.json`
@@ -431,6 +490,21 @@ rollback --prune --keep 5       # 清理历史快照（默认保留 5 个）
 
 **结论**：由于备份侧采用"模块通配 + 动态标记展开 + 全局排除"，恢复侧采用"列交集 + 白名单解包 + JSON 感知重写"，
 5.9 的新增列与新增目录对现有代码是**零改造成本**的；真正需要干预的只有"跨机有害的迁移标记"和"旧版遗留账号目录"两项，均已在 v3.1.0 修正。
+
+### WorkBuddy 5.10 – 5.12 的变更点（v3.3.0 补齐）
+
+以下为在本机 5.12.3 上比对 `~/.workbuddy` 与 `workbuddy.db` 得到的实测差异：
+
+| 变更项 | 5.12 实测情况 | 对代码的影响 | 处理 |
+|--------|---------------|--------------|------|
+| 新增表 `spaces` | 3 行，含 `primary_folder_path`、`create_folder_path`、`device_id` | 空间（资料库）跨机后路径失效、空间不显示 | **已处理**：纳入 `shared` 模块合并，两个路径列参与 `--auto-map` 重写 |
+| 新增表 `local_skills` | 85 行，技能索引（`file_path` 为主键） | 技能目录已迁移但索引缺失时，技能列表可能空白 | **已处理**：纳入 `skills` 模块合并 |
+| 新增表 `session_model_switch_events` | 2 行，会话内模型切换记录 | 时间线缺一段 | **已处理**：纳入 `conversations` 模块合并 |
+| 新增表 `space_folders`（复合主键） | 1 行 | 行级 pk 判定不支持复合键 | **未合并**（空间文件夹排序，客户端会重建） |
+| `assistant-display/`、`user-display/`、`workspace-display-names.json` | 助手显示配置 / 用户显示配置 / 工作区自定义名 | 之前整类漏备份，恢复后助手名与工作区名回默认 | **已处理**：纳入 `config` 模块 |
+| `app/app-config.json` | 86B，混有 `personalization`（自定义指令/语气）与 `sandboxSafetyEnabled` 等运行时开关 | 整文件覆盖会把别机的沙箱开关带过来 | **已处理**：只合并 `personalization` 子树，逐键补缺（`--conflict overwrite` 才覆盖同键） |
+| `artifact-index/*.json` 的 `uri` | URL 编码绝对路径，如 `file-changes://%2FUsers%2Fli%2F...` | 只做字符串前缀替换会因编码失配，产物列表指向死路径 | **已处理**：`unquote → 前缀重写 → quote`，保留 scheme |
+| `user-state.json`、`workspace-state.json`、`failover.json*` | 本机运行态 / 窗口布局 / 故障转移标记 | 迁移后污染目标端状态 | **已处理**：移出 `config`，加入全局排除清单 |
 
 ### 平台差异处理清单
 
@@ -463,15 +537,16 @@ REM    python --version   应显示 3.9 及以上
 REM ② 环境兼容性自检 (推荐每台新机器先跑一次)
 python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py compat
 
-REM ③ 端到端一致性自检 (18 项用例, 秒级)
+REM ③ 端到端一致性自检 (23 项用例, 秒级)
 python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py selftest
 
 REM ④ 备份 (注意: 全局参数必须放在子命令之前)
-python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py backup -o D:\Backup
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py backup --profile lite -o D:\Backup
 
 REM ⑤ 恢复前务必完全退出 WorkBuddy (含托盘图标), 然后:
-python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py restore D:\Backup\wb-backup-xxx.tar.gz --conflict merge --auto-map
-python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py rollback --latest
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py restore D:\Backup\wb-backup-xxx.tar.gz --profile auto
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py doctor        REM 资产就位校验
+python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py rollback --latest   REM 结果不符预期时撤销
 ```
 
 嫌路径长就先设个别名（PowerShell，写进 `$PROFILE` 永久生效）：
@@ -486,24 +561,22 @@ wbm compat
 - **解释器**：`wb.py` 会在版本不足 3.9 时依次探测 `python3` → `python` → `py -3` 自动重启自己；全都没有时给出安装指引并返回退出码 1。
 - **编码**：`wb.py` 强制 `stdout/stderr` 走 UTF-8 + `errors=replace`，中文路径与日志不会中断迁移；PowerShell 用户如仍乱码，
   可先执行 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`。
-- **退出码**：`0` 成功 / `1` 错误 / `2` 校验失败（包被拒绝，未写入任何数据）/ `3` 权限不足 / `4` 用户中断。
+- **退出码**：`0` 成功 / `1` 错误（含 `doctor` 有缺项）/ `2` 校验失败（包被拒绝，未写入任何数据）/ `3` 权限不足（含沙箱剥写）/ `4` 用户中断。
 - **不要以管理员运行**：会改变 `USERPROFILE` 指向的对象，导致备份/恢复的目标目录不是日常使用的那个。
 - **路径含空格**：请用引号包裹，例如 `restore "D:\My Backup\wb-backup-xxx.tar.gz"`。
 - **OneDrive / 网盘目录**：避免把 `.workbuddy` 放在未同步完成的网盘目录内，恢复时会有文件占用。
 - **安全软件**：首次运行可能被拦截，放行或临时关闭实时保护即可。
 - **PowerShell 7 / 旧 conhost**：输出为纯文本（无 ANSI 颜色、无 emoji），不存在控制字符乱码问题。
 
-#### 免手动自动恢复（wb_auto.py，v3.3 新增）
+#### 免手动自动恢复（wb_auto.py）
 
 Windows 下 WorkBuddy 运行时 `workbuddy.db` 被进程锁住，直接 `restore` 会被 `EXIT_PERMISSION(3)` 拒绝；传统做法是「手动退出 WorkBuddy → 手动双击 bat」，很容易漏掉托盘图标。`scripts/wb_auto.py` 把这一步也自动化了：注册一个**计划任务作为看门狗**（Task Scheduler 持有进程，不随会话退出），轮询到 WorkBuddy 进程消失、句柄释放后自动执行恢复，恢复完合并插件注册表并可选自动重开，全程写日志，结束后自删计划任务。
 
 ```bat
 REM A) 注册看门狗（推荐）：立刻返回，之后你随手退出 WorkBuddy 即可
 python wb-migrate\scripts\wb_auto.py restore D:\Backup\wb-backup-xxx.tar.gz --relaunch
-
 REM B) 已经退出 WorkBuddy，立即执行
 python wb-migrate\scripts\wb_auto.py restore D:\Backup\wb-backup-xxx.tar.gz --now
-
 REM 查看看门狗状态 / 取消
 python wb-migrate\scripts\wb_auto.py status
 python wb-migrate\scripts\wb_auto.py cancel
@@ -511,8 +584,8 @@ python wb-migrate\scripts\wb_auto.py cancel
 
 - 需要 Python 3.9+；计划任务用当前用户身份注册，**不需要管理员**。
 - 恢复仍在原有回滚机制之内：出错可 `python scripts\wb.py rollback --latest`。
+- 默认只恢复 `conversations,memory,tasks,automations,experts`，要全量用 `--modules` 指定。
 - `__watch` 是计划任务调用的内部入口，不要手动执行。
-- macOS / Linux 不需要本脚本，退出 WorkBuddy 后直接 `restore` 即可（无进程锁）。
 
 ### 验证方式
 
@@ -596,13 +669,14 @@ Windows 端建议按同样顺序执行一遍 `compat` → `selftest` → `scan` 
 wb-migrate/
 ├── SKILL.md                    # Skill 定义 (触发/用法/模块表)
 ├── README.md                   # 本文档
+├── references/faq.md           # 按错误码速查 + 症状排查
 ├── agents/openai.yaml          # 可选 UI 元数据
 ├── scripts/
+│   ├── wb.py                   # 三端统一入口 (解释器探测 / UTF-8 兜底 / 参数透传)
 │   ├── wb_migrate.py           # 核心引擎 (单文件, 仅标准库, Python 3.9+)
-│   ├── wb_auto.py              # Windows 免手动自动恢复编排器 (看门狗 + 自动重开)
-│   └── wb.py                   # 跨平台启动器 (解释器检查 + UTF-8 兜底 + 参数透传)
-├── wb-migrate.sh               # [仓库版] macOS/Linux 薄封装, SkillHub 分发包不含
-└── wb-migrate.bat              # [仓库版] Windows 薄封装, SkillHub 分发包不含
+│   └── wb_auto.py              # Windows 免手动自动恢复 (计划任务看门狗)
+├── wb-migrate.sh               # macOS/Linux 薄封装 (exec 透传)
+└── wb-migrate.bat              # Windows 薄封装
 ```
 
 引擎分区（单文件内按区块组织）：
@@ -642,19 +716,20 @@ CLI (main/build_parser)
 |------|------|
 | `scan` | `--modules L` `--include-large` |
 | `modules` | `--json` |
-| `backup` | `-o/--output DIR`、`--modules L`、`--exclude-modules L`、`--exclude GLOB`(多次)、`--include-large`、`--include-other`、`--include-self`、`--no-redact`、`--level 1-9`(默认6)、`--dry-run`、`--resume ID` |
+| `backup` | `-o/--output DIR`、`--profile lite\|full\|backup`、`--modules L`、`--exclude-modules L`、`--exclude GLOB`(多次)、`--include-large`、`--include-other`、`--include-self`、`--no-redact`、`--level 1-9`(默认6)、`--dry-run`、`--resume ID` |
 | `info` | `archive`、`--verify` |
-| `verify` | `archive` |
-| `restore` / `migrate` | `archive`、`--conflict merge\|overwrite\|rename`、`--modules L`、`--dry-run`、`--auto-map`、`--target-user-id UUID`、`--no-backup`、`--allow-unknown`、`--all-tables`、`--create-missing-tables` |
+| `verify` | `archive` — 仅校验包完整性（sha256） |
+| `restore` / `migrate` | `archive`、`--profile auto\|lite\|full`、`--conflict merge\|overwrite\|rename`、`--modules L`、`--dry-run`、`--auto-map`、`--target-user-id UUID`、`--no-backup`、`--allow-unknown`、`--all-tables`、`--create-missing-tables` |
+| `doctor` | `--json` — 导入后资产就位校验（10 项，`all-present`/`degraded`/`broken`） |
 | `rollback` | `--list`、`--latest`、`--id ID`、`--dry-run`、`--hard`、`--prune`、`--keep N` |
 | `accounts` | `--json` — 列出本机账号（同设备多账号切换，只读） |
 | `switch` | `--to USER_ID`(必填)、`--from USER_ID`、`--config-policy keep\|overwrite\|merge`、`--db-mode keep\|merge\|stash`、`--dry-run`、`--no-auto-rollback`、`--report-file PATH` |
 | `compat` | `--json` — 环境兼容性自检报告 |
-| `selftest` | 无参数 — 跨平台端到端一致性自检（18 项用例，含 3 项账号切换） |
+| `selftest` | 无参数 — 跨平台端到端一致性自检（23 项用例，含 3 项账号切换、预设/沙箱/索引/配置/体检 5 项） |
 
 全局（子命令之前）：`--wb-home PATH`（或环境变量 `WB_MIGRATE_HOME`）、`-v/--verbose`、`-q/--quiet`、`--version`。
 
-退出码：0 成功 / 1 通用错误 / 2 校验失败 / 3 权限不足 / 4 用户中断。
+退出码：0 成功 / 1 通用错误（含 `doctor` 有缺项） / 2 校验失败 / 3 权限不足（含沙箱剥写） / 4 用户中断。
 
 ### 环境变量
 
@@ -682,6 +757,8 @@ CLI (main/build_parser)
 
 ## 故障排查
 
+> 报错首行带 `[E-XXX]` 稳定错误码，按码查表见 [`references/faq.md`](references/faq.md)；下表是更高频的症状视角。
+
 | 症状 | 原因与解决 |
 |------|-----------|
 | 恢复后任务可见但报"工作目录已被删除" | 跨平台路径未映射；用 `restore <pkg> --auto-map` 重新恢复（merge 幂等） |
@@ -692,6 +769,13 @@ CLI (main/build_parser)
 | 恢复中断想放弃 | `rollback --latest` 撤销已应用改动 |
 | 备份中断 | 按提示 `backup --resume <BACKUP_ID>` 续传；或忽略 staging（自动保留 7 天后可手动删 `~/.workbuddy/.wb-migrate-tmp/`） |
 | 权限不足退出码 3 | WorkBuddy 沙箱模式弹窗点「允许」，或切「完全放开」；写目录见错误信息 |
+| `[E-SANDBOX]` 写后读回为空 | 沙箱剥写：关闭沙箱/切「完全放开」后重跑（幂等，不会写脏）；与 `E-PERM` 区分开 |
+| `doctor` 报 degraded / 某项 `[!]` | 按该项提示补模块（如 `--modules skills`），补完再跑一次 `doctor` |
+| 恢复后产物列表指向死路径 | `artifact-index` 的 URI 是编码路径；`restore <pkg> --auto-map --modules artifacts` 重跑修复 |
+| 恢复后空间/资料库不显示 | `spaces` 随 `shared` 模块合并，根目录需 `--auto-map` 重写；目录缺则重建后再 pin |
+| 备份报 `[跳过] 不可读: …` | v3.2.1 起单个文件权限/占用/沙箱拦截只跳过该文件并记录到 manifest 的 `skipped_unreadable`，备份继续完成（v3.2.0 及之前会整体以退出码 3 失败）。若该文件必须备份，先解除占用/授权后重跑 |
+| Windows 沙箱拦截 `file-read`（常见于中文路径） | 是会话沙箱拦截了**代理自己**发起的文件读取，不是脚本问题。正确做法：① 直接让脚本跑完（不可读文件会自动跳过）；② 或在终端里手动运行 `wb-migrate.bat`；③ 不要让对话代理用 cat/PowerShell 逐个读文件去"绕过"——反复被拦 + 长上下文会触发模型重复输出循环（表现为一直 "Now. / Let me emit."），白白消耗额度 |
+| 会话中执行卡在重复输出（"Now. Let me emit. Go. …"） | 这是大模型的退化生成循环，不是工具死循环。点停止 → 新开会话 → 把备份/恢复作为**单条命令**执行并重定向日志：`wb-migrate.bat backup -o D:\Backup -q > backup.log 2>&1`，只查看日志尾部；不要让代理逐文件排查 |
 | Windows 控制台乱码 | 已强制 UTF-8 输出（`errors=replace`）；如仍异常改用 PowerShell 或重定向到文件 |
 | 旧包恢复告警"未知顶层条目" | v2 包内含白名单外目录（如 binaries/）；确需导入加 `--allow-unknown` |
 | 回滚提示 `[SKIP] 行已变化` | 恢复后该行又被修改过，为保护你的改动未删除；确认不要可 `rollback --hard` |
@@ -712,7 +796,7 @@ python3 ~/.workbuddy/skills/wb-migrate/scripts/wb_migrate.py scan
 
 - 依赖：Python 3.9+（仅标准库）；**无需 pip install 任何包**
 - 平台：macOS 12+ / Windows 10 1809+ / Linux（详见[环境兼容性](#环境兼容性)）
-- Windows：`python %USERPROFILE%\.workbuddy\skills\wb-migrate\scripts\wb.py <命令>`（自动处理编码、解释器探测与退出码）；`wb-migrate.bat` 仅仓库版附带
+- Windows：用 `wb-migrate.bat`（自动处理代码页、解释器探测与退出码）
 - 升级覆盖安装即可，旧备份包 (v1/v2) 仍可恢复
 - 新机器建议先跑：`wb-migrate compat` 与 `wb-migrate selftest`
 
@@ -744,7 +828,9 @@ python3 ~/.workbuddy/skills/wb-migrate/scripts/wb_migrate.py scan
 
 | 版本 | 变更 |
 |------|------|
-| v3.3.0 | **专家模块与免手动恢复**：`experts` 模块补齐 `plugins/cache/experts`（5.9 起专家实体全部在此，原先只写 `experts` 会漏 100% 的专家），同时纳入 `plugins/marketplaces/experts`、`plugins/marketplaces/my-experts`，新增 `plugins/installed_plugins.json` / `configured-plugins.json` / `known_marketplaces.json` 注册表文件，并把 `.in_use`、`.downloaded_at` 列为机器态排除；新增 `scripts/wb_auto.py`（Windows 免手动自动恢复：注册 `schtasks` 看门狗 → 轮询进程消失 → 句柄释放后自动 restore → 合并专家插件注册表 → 可选 `--relaunch` 重开 → 自删任务，全程写日志）；Windows 控制台强制 UTF-8（`errors=replace`），中文路径/日志不再因 GBK 编解码中断迁移；新增跨平台启动器 `scripts/wb.py`（三端统一入口：Python 版本检查 + 自动换解释器重启、UTF-8 兜底、参数与退出码透传），SkillHub 分发包不再携带 `.bat` / `.sh`（市场不接受 `.bat`）|
+| v3.4.0 | **合并两条并行分支并吸收 WorkBuddy 迁移助手（@indiv-gaiying/workbuddy-migration-assistant）的工程做法**。新增 `--profile lite|full|backup|auto` 预设档案；新增 `doctor` 导入后资产就位校验（10 项检查 / `all-present`·`degraded`·`broken` / `--json` / 缺项给修复命令）；写权限预检升级为"写后读回"，区分 `E-PERM` 与沙箱剥写 `E-SANDBOX`；全流程稳定错误码（`E-LOCK`/`E-PERM`/`E-SANDBOX`/`E-BADPKG`/`E-CHECKSUM`…）+ `references/faq.md` 速查表；恢复端新增 `artifact-index`/`media-index`/`changes-index` 的 URL 编码路径重写（`unquote → 前缀重写 → quote`）；`app/app-config.json` 改为只合并 `personalization` 子树；补齐 5.10–5.12 资产（`assistant-display`/`user-display`/`workspace-display-names.json`/`knowledge-file-fingerprints`/`deliverables`/`brain`/`templates`/`space-history`/`buddy-skill-store`）与新表（`spaces`/`local_skills`/`session_model_switch_events`，`spaces` 路径列参与 auto-map）；移出跨机有害运行态（`user-state`/`workspace-state`/`failover`）；备份规划按相对路径去重；合并 GitHub 分支的专家插件路径（`plugins/cache/experts` 等）、插件缓存机器态排除（`.in_use`/`.downloaded_at`）与 Windows UTF-8 加固；`selftest` 扩至 23 项（新增 C19–C23） |
+| v3.3.0 | **专家模块修复 + Windows 免手动自动恢复**：`experts` 补齐 `plugins/cache/experts`、`plugins/marketplaces/experts|my-experts`（5.9 专家实体真实位置）与插件注册表 JSON；新增 `scripts/wb_auto.py`（计划任务看门狗：退出即恢复 + 自动重开 + 注册表合并）；新增跨平台启动器 `scripts/wb.py`（解释器探测 / UTF-8 兜底 / 参数与退出码透传），市场包不再带 `.bat`/`.sh`；Windows 编码与单文件不可读加固 |
+| v3.2.1 | **修复单文件不可读打穿整个备份**：打包阶段单个文件 PermissionError/占用/沙箱拦截改为跳过并记录（manifest 新增 `skipped_unreadable` 字段，收尾汇总前 5 条），不再以退出码 3 中止；故障排查新增"沙箱拦截 file-read"与"会话重复输出循环"两条指引 |
 | v3.2.0 | **新增同设备多账号切换**：`accounts` / `switch` 命令；按账号隔离区存储（data/shared/db-rows）；三种同名配置策略（keep/overwrite/merge）+ 三种数据库模式（keep/merge/stash）；切换前自动备份、失败自动回滚、`switch-report.json` 报告；账号识别多源聚合（强/弱信号目录 + DB + 隔离区）；当前账号判定支持切换记录与文件 mtime；`selftest` 扩至 18 项（新增 C16/C17/C18）；统一 `_mkdir` 走 `fs_path` 规避 Windows 长路径 |
 | v3.1.0 | 环境兼容性：支持矩阵 5.6–5.9 与 Windows 10 1809+；版本检测三路兜底；Windows 适配层（长路径前缀/保留名净化/大小写不敏感兜底/只读提升/统一 LF/运行占用检测）；新增 `compat` 命令与 `selftest` 15 项用例；修正 5.9 机器态排除项与异 OS 工作区路径误建 |
 | v3.0.0 | 结构化备份包 v3（manifest + checksums + database/ + modules/）、12 模块、三冲突策略、回滚日志、脱敏、进度日志与断点续传 |
